@@ -1,0 +1,47 @@
+# src/backend/lyrics/models.py
+from dataclasses import dataclass, field
+from typing import List, Optional
+
+
+@dataclass
+class LyricsWord:
+    """A single word with word-level timing (when a source actually provides it)."""
+    text: str
+    start: float
+    end: float
+    confidence: float = 1.0
+
+
+@dataclass
+class LyricsLine:
+    """A single lyric line. `words` is populated only if the source is word-synced
+    (e.g. BetterLyric TTML, Musixmatch rich-sync) or after forced alignment has run."""
+    text: str
+    start: float
+    end: Optional[float] = None
+    words: List[LyricsWord] = field(default_factory=list)
+
+
+@dataclass
+class LyricsResult:
+    """Normalized output shape every providers converts its raw response into,
+    so the pipeline and the aligner never need to know which providers a result
+    came from."""
+    source: str                      # e.g. "lrclib", "simpmusic", "betterlyric", ...
+    artist: str                      # artist/title as reported BY THE PROVIDER,
+    title: str                       # used for match verification against the request
+    lines: List[LyricsLine] = field(default_factory=list)
+    plain_text: str = ""             # fallback plain lyrics, no timing at all
+    is_word_synced: bool = False     # True if `lines[*].words` is already populated
+    is_line_synced: bool = False     # True if lines have real timestamps
+    duration_hint: Optional[float] = None
+    match_score: float = 0.0         # filled in by the pipeline after verification
+
+    @property
+    def has_timing(self) -> bool:
+        return self.is_line_synced or self.is_word_synced
+
+    def all_text(self) -> str:
+        if self.lines:
+            return "\n".join(l.text for l in self.lines if l.text.strip())
+        return self.plain_text

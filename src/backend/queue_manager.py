@@ -1,4 +1,4 @@
-﻿# src/backend/queue_manager.py
+# src/backend/queue_manager.py
 import threading
 import queue
 import time

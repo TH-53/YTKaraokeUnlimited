@@ -1,4 +1,4 @@
-﻿# src/backend/pywebview_api.py
+# src/backend/pywebview_api.py
 from src.backend.queue_manager import PlaybackQueueManager
 
 

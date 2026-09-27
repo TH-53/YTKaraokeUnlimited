@@ -1,7 +1,23 @@
-﻿yt-dlp>=2024.3.10
+yt-dlp>=2026.8.19
 requests>=2.31.0
 faster-whisper>=1.0.0
 onnxruntime-gpu>=1.17.0
 numpy>=1.24.0
 librosa>=0.10.1
 soundfile>=0.12.1
+ytmusicapi>=1.11.0
+thefuzz>=0.22.1
+
+# Already required transitively by separator.py (StemSeparator), listed
+# explicitly now because aligner.py's ForcedAligner also needs them directly:
+# torchaudio>=2.1 for the MMS_FA forced-alignment pipeline / forced_align()
+# and merge_tokens() (both added in 2.1). Install with the CUDA build that
+# matches your existing torch install if you want forced alignment on GPU;
+# it falls back to CPU automatically otherwise.
+torch>=2.1.0
+torchaudio>=2.1.0
+
+# Optional-choice separator backend. The app still defaults to the bundled local model.
+audio-separator>=0.47.0,<0.48.0
+
+psutil>=5.9.0

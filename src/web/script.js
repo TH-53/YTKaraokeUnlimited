@@ -22,6 +22,14 @@ class KaraokeApp {
     this.searchResults = [];
     this.viewMode = "queue";
 
+    // Search mode: "top" (combined best-guess, default), "title" (title-only),
+    // or "artist" (resolve an artist channel, possibly via disambiguation,
+    // then browse their songs).
+    this.searchMode = "top";
+    this.currentSearchView = "tracks"; // "tracks" | "candidates" -- which sidebar list is showing
+    this.lastArtistCandidates = null;  // kept around so a "songs" view can offer a Back row
+    this.viewingArtist = null;         // {id, name, thumbnail} when browsing one artist's songs
+
     this.settings = {
       speed: 1,
       pitch: 0,
@@ -44,6 +52,7 @@ class KaraokeApp {
     this.sidebar = document.getElementById("sidebar");
 
     this.searchInput = document.getElementById("search-input");
+    this.modeTabs = Array.from(document.querySelectorAll(".mode-tab"));
     this.separatorSelect = document.getElementById("separator-select");
     this.sidebarTitle = document.getElementById("sidebar-title");
     this.sidebarSubtitle = document.getElementById("sidebar-subtitle");
@@ -107,8 +116,20 @@ class KaraokeApp {
       if (this.viewMode === "queue") {
         this.renderQueueView();
       } else {
-        this.renderSearchResults(this.searchResults);
+        this.renderCurrentSearchView();
       }
+    });
+
+    this.modeTabs.forEach((tab) => {
+      tab.addEventListener("click", () => {
+        this.searchMode = tab.dataset.mode;
+        this.modeTabs.forEach((t) => {
+          const active = t === tab;
+          t.classList.toggle("active", active);
+          t.setAttribute("aria-selected", active ? "true" : "false");
+        });
+        this.updateSearchPlaceholder();
+      });
     });
 
     this.btnToggleSidebar.addEventListener("click", () => this.toggleSidebar());
@@ -174,7 +195,7 @@ class KaraokeApp {
 
     this.lyricsOffset.addEventListener("input", () => {
       const value = Number(this.lyricsOffset.value);
-      this.settings.lyricsOffsetMs = Number.isFinite(value) ? Math.max(-50000, Math.min(50000, value)) : 0;
+      this.settings.lyricsOffsetMs = Number.isFinite(value) ? Math.max(-5000, Math.min(5000, value)) : 0;
       this.lyricsOffset.value = this.settings.lyricsOffsetMs;
       this.saveSettings();
       this.syncStep();
@@ -422,6 +443,23 @@ class KaraokeApp {
     return option ? option.textContent : "Primary (Offline)";
   }
 
+  updateSearchPlaceholder() {
+    const placeholders = {
+      top: "Search songs, artists or YouTube...",
+      title: "Search by song title...",
+      artist: "Search for an artist...",
+    };
+    this.searchInput.placeholder = placeholders[this.searchMode] || placeholders.top;
+  }
+
+  renderCurrentSearchView() {
+    if (this.currentSearchView === "candidates") {
+      this.renderArtistCandidates(this.lastArtistCandidates || []);
+    } else {
+      this.renderSearchResults(this.searchResults);
+    }
+  }
+
   executeSearch() {
     const query = this.searchInput.value.trim();
     if (query.length > 0) {
@@ -433,26 +471,24 @@ class KaraokeApp {
   async triggerSearch(query) {
     try {
       this.emptyTitle.textContent = "Searching...";
-      this.emptyDesc.textContent = "Finding tracks & pre-existing karaoke versions.";
+      this.emptyDesc.textContent = this.searchMode === "artist"
+        ? "Looking up matching artists..."
+        : "Finding tracks & pre-existing karaoke versions.";
       this.emptyState.classList.remove("hidden");
       this.itemsList.classList.add("hidden");
+      // A fresh top-level search invalidates whatever artist-disambiguation
+      // context we might have had -- only selectArtistCandidate() (picking a
+      // candidate from that list) should carry it forward.
+      this.lastArtistCandidates = null;
+      this.viewingArtist = null;
 
-      const response = await fetch(`${API_BASE}/search?q=${encodeURIComponent(query)}`);
+      const response = await fetch(
+        `${API_BASE}/search?q=${encodeURIComponent(query)}&mode=${this.searchMode}`
+      );
       if (!response.ok) throw new Error("Backend search request failed");
 
-      this.searchResults = await response.json();
-      this.itemCount.textContent = this.searchResults.length;
-
-      if (!this.searchResults || this.searchResults.length === 0) {
-        this.emptyTitle.textContent = "No results found";
-        this.emptyDesc.textContent = "Try searching with different artist or track names.";
-        this.emptyState.classList.remove("hidden");
-        this.itemsList.classList.add("hidden");
-      } else {
-        this.emptyState.classList.add("hidden");
-        this.itemsList.classList.remove("hidden");
-        this.renderSearchResults(this.searchResults);
-      }
+      const payload = await response.json();
+      this.handleSearchPayload(payload, "Try searching with different artist or track names.");
     } catch (err) {
       console.error("Search error:", err);
       this.emptyTitle.textContent = "Search failed";
@@ -460,11 +496,121 @@ class KaraokeApp {
     }
   }
 
+  handleSearchPayload(payload, noResultsHint) {
+    if (payload && payload.type === "candidates") {
+      this.currentSearchView = "candidates";
+      this.renderArtistCandidates(payload.candidates || []);
+      return;
+    }
+
+    this.currentSearchView = "tracks";
+    this.searchResults = (payload && payload.tracks) || [];
+    this.viewingArtist = (payload && payload.artist) || null;
+    this.itemCount.textContent = this.searchResults.length;
+
+    if (this.searchResults.length === 0) {
+      this.emptyTitle.textContent = "No results found";
+      this.emptyDesc.textContent = noResultsHint || "No songs found for this artist.";
+      this.emptyState.classList.remove("hidden");
+      this.itemsList.classList.add("hidden");
+    } else {
+      this.emptyState.classList.add("hidden");
+      this.itemsList.classList.remove("hidden");
+      this.renderSearchResults(this.searchResults);
+    }
+  }
+
+  renderArtistCandidates(candidates) {
+    this.lastArtistCandidates = candidates;
+    this.sidebarTitle.textContent = "Select an artist";
+    this.itemCount.textContent = candidates.length;
+    this.itemsList.innerHTML = "";
+
+    if (!candidates.length) {
+      this.sidebarSubtitle.textContent = "No matching artists found";
+      this.emptyTitle.textContent = "No matching artists";
+      this.emptyDesc.textContent = "Try a different spelling, or use Top Search instead.";
+      this.emptyState.classList.remove("hidden");
+      this.itemsList.classList.add("hidden");
+      return;
+    }
+
+    this.sidebarSubtitle.textContent = "Multiple matching artists found -- pick one";
+    this.emptyState.classList.add("hidden");
+    this.itemsList.classList.remove("hidden");
+
+    candidates.forEach((candidate) => {
+      const card = document.createElement("li");
+      card.className = "artist-candidate-card";
+
+      if (candidate.thumbnail) {
+        const img = document.createElement("img");
+        img.src = candidate.thumbnail;
+        img.alt = "";
+        card.appendChild(img);
+      }
+
+      const details = document.createElement("div");
+      details.innerHTML = `
+        <div style="color: #ffffff; font-weight: 600; font-size: 14px;">${candidate.name}</div>
+        <div style="color: #aaaaaa; font-size: 12px; margin-top: 2px;">${candidate.subscribers || "YouTube Music artist"}</div>
+      `;
+      card.appendChild(details);
+
+      card.addEventListener("click", () => this.selectArtistCandidate(candidate));
+      this.itemsList.appendChild(card);
+    });
+  }
+
+  async selectArtistCandidate(candidate) {
+    try {
+      this.emptyTitle.textContent = "Loading songs...";
+      this.emptyDesc.textContent = `Fetching ${candidate.name}'s catalog.`;
+      this.emptyState.classList.remove("hidden");
+      this.itemsList.classList.add("hidden");
+
+      const response = await fetch(
+        `${API_BASE}/artist-songs?channel_id=${encodeURIComponent(candidate.id)}`
+      );
+      if (!response.ok) throw new Error("Artist songs request failed");
+
+      const payload = await response.json();
+      // Backfill the name/thumbnail the user actually clicked, in case the
+      // backend didn't have them handy for a directly-picked channel id.
+      if (payload && payload.artist && !payload.artist.name) {
+        payload.artist.name = candidate.name;
+        payload.artist.thumbnail = candidate.thumbnail;
+      }
+      this.handleSearchPayload(payload, `No songs found for ${candidate.name}.`);
+    } catch (err) {
+      console.error("Artist songs error:", err);
+      this.emptyTitle.textContent = "Couldn't load songs";
+      this.emptyDesc.textContent = "Ensure backend server is active at 127.0.0.1:8000";
+    }
+  }
+
   renderSearchResults(results) {
-    this.sidebarTitle.textContent = "Search Results";
-    this.sidebarSubtitle.textContent = "YouTube Music matches";
+    const artistName = this.viewingArtist && this.viewingArtist.name;
+    this.sidebarTitle.textContent = artistName ? `Songs by ${artistName}` : "Search Results";
+    this.sidebarSubtitle.textContent = artistName
+      ? "From this artist's YouTube Music catalog"
+      : "YouTube Music matches";
     this.itemCount.textContent = results.length;
     this.itemsList.innerHTML = "";
+
+    // Only offer a way back if we actually came from a disambiguation step
+    // with more than one option -- an auto-resolved single-artist match has
+    // nothing to go "back" to.
+    if (this.viewingArtist && this.lastArtistCandidates && this.lastArtistCandidates.length > 1) {
+      const backRow = document.createElement("li");
+      backRow.className = "artist-back-row";
+      backRow.textContent = "\u2190 Back to artist results";
+      backRow.addEventListener("click", () => {
+        this.currentSearchView = "candidates";
+        this.renderArtistCandidates(this.lastArtistCandidates);
+      });
+      this.itemsList.appendChild(backRow);
+    }
 
     results.forEach((item) => {
       const card = document.createElement("li");
@@ -492,6 +638,7 @@ class KaraokeApp {
       }
 
       const details = document.createElement("div");
+      details.className = "search-result-details";
       details.innerHTML = `
         <div style="color: #ffffff; font-weight: 600; font-size: 14px;">${item.title}</div>
         <div style="color: #aaaaaa; font-size: 12px; margin-top: 2px;">${item.artist}</div>
@@ -521,7 +668,54 @@ class KaraokeApp {
       card.appendChild(leftBlock);
       card.appendChild(btn);
       this.itemsList.appendChild(card);
+
+      this.maybeCheckKaraoke(item, card);
     });
+  }
+
+  /**
+   * Progressive enrichment: /api/search deliberately does NOT check karaoke
+   * availability for most rows inline anymore (that used to mean up to
+   * ~15-20 extra YouTube searches before the FIRST result appeared). Instead
+   * each row checks for itself, right after it's already on screen, and
+   * upgrades its own button in place when a pre-made karaoke version turns
+   * up -- the list is interactive immediately and rows individually get
+   * faster/better as their checks resolve, instead of the whole list
+   * blocking on all of them up front.
+   */
+  maybeCheckKaraoke(item, card) {
+    if (!item.karaoke_check_pending) return;
+
+    fetch(`${API_BASE}/karaoke-check?artist=${encodeURIComponent(item.artist)}&title=${encodeURIComponent(item.title)}`)
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        item.karaoke_check_pending = false;
+        if (!data || !data.found) return;
+        item.url = data.url;
+        item.action = "play";
+        item.is_existing_karaoke = true;
+        item.karaoke_kind = data.kind;
+        this.refreshResultCard(card, item);
+      })
+      .catch(() => {
+        item.karaoke_check_pending = false;
+      });
+  }
+
+  refreshResultCard(card, item) {
+    if (!card.isConnected) return; // the list may have re-rendered since the check started
+    const btn = card.querySelector("button");
+    if (btn) {
+      btn.textContent = "Play";
+      btn.style.backgroundColor = "#2e7d32";
+    }
+    const details = card.querySelector(".search-result-details");
+    if (details && !details.querySelector(".result-badge-karaoke")) {
+      const badge = document.createElement("div");
+      badge.className = "result-badge-karaoke";
+      badge.textContent = "Karaoke version found";
+      details.appendChild(badge);
+    }
   }
 
   async handleSongAction(item) {

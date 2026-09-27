@@ -11,6 +11,11 @@
     <!-- Top Header / Search Bar -->
     <header class="top-bar">
       <div class="search-container">
+        <div class="search-mode-tabs" id="search-mode-tabs" role="tablist" aria-label="Search mode">
+          <button type="button" class="mode-tab active" data-mode="top" role="tab" aria-selected="true">Top</button>
+          <button type="button" class="mode-tab" data-mode="title" role="tab" aria-selected="false">Title</button>
+          <button type="button" class="mode-tab" data-mode="artist" role="tab" aria-selected="false">Artist</button>
+        </div>
         <input type="text" id="search-input" placeholder="Search songs, artists or YouTube..." autocomplete="off">
       </div>
       <div class="controls-container">
@@ -87,7 +92,7 @@
           <label class="setting-row">
             <span>Realignment</span>
             <div class="inline-field">
-              <input id="lyrics-offset" class="settings-number" type="number" min="-50000" max="50000" step="10" value="0">
+              <input id="lyrics-offset" class="settings-number" type="number" min="-5000" max="5000" step="10" value="0">
               <span>ms</span>
             </div>
           </label>

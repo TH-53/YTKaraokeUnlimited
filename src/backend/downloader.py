@@ -1,12 +1,16 @@
 import os
 from pathlib import Path
 import yt_dlp
-from .sanitizer import parse_artist_and_title, get_dedup_key, get_folder_name
+from .sanitizer import get_folder_name
+
 PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
 TOOLS_DIR = PROJECT_ROOT / "bin" / "tools"
 CONTENT_DIR = PROJECT_ROOT / "content" / "generated"
 
+
 class AudioDownloader:
+    """Download audio after the search pipeline has already selected a source."""
+
     def __init__(self, output_dir: Path = CONTENT_DIR):
         self.output_dir = Path(output_dir)
         self.raw_dir = self.output_dir / "_raw_temp"
@@ -14,110 +18,80 @@ class AudioDownloader:
         self.ffmpeg_path = str(TOOLS_DIR / "ffmpeg.exe") if (TOOLS_DIR / "ffmpeg.exe").exists() else None
 
     def _is_local_generated(self, artist: str, title: str) -> bool:
-        song_folder = get_folder_name(artist, title)
-        song_dir = self.output_dir / song_folder
-        vocal_file = song_dir / "vocal.wav"
-        inst_file = song_dir / "instrumental.wav"
-        return vocal_file.exists() and inst_file.exists()
-
-    def _find_yt_karaoke_version(self, artist: str, title: str) -> str | None:
-        query = f"ytsearch1:{artist} {title} karaoke instrumental"
-        ydl_opts = {
-            'quiet': True,
-            'no_warnings': True,
-            'extract_flat': True,
-            'skip_download': True
-        }
-        if self.ffmpeg_path:
-            ydl_opts['ffmpeg_location'] = str(TOOLS_DIR)
-
-        try:
-            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                info = ydl.extract_info(query, download=False)
-                entries = info.get('entries', []) if info else []
-                if entries:
-                    entry = entries[0]
-                    k_title = entry.get('title', '').lower()
-                    if any(k in k_title for k in ['karaoke', 'instrumental', 'sing along']):
-                        return f"https://www.youtube.com/watch?v={entry.get('id')}"
-        except Exception:
-            pass
-        return None
-
-    def search_youtube_music(self, query: str, limit: int = 8) -> list:
-        ydl_opts = {
-            'quiet': True,
-            'no_warnings': True,
-            'extract_flat': True,
-            'skip_download': True
-        }
-        if self.ffmpeg_path:
-            ydl_opts['ffmpeg_location'] = str(TOOLS_DIR)
-
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            info = ydl.extract_info(f"ytsearch{limit}:{query}", download=False)
-            raw_entries = info.get('entries', []) if info else []
-
-        seen_keys = set()
-        results = []
-
-        for entry in raw_entries:
-            if not entry:
-                continue
-
-            raw_title = entry.get('title', '')
-            channel = entry.get('uploader') or entry.get('channel') or ''
-            artist, title = parse_artist_and_title(raw_title, channel)
-
-            dedup_key = get_dedup_key(artist, title)
-            if dedup_key in seen_keys or not title:
-                continue
-            seen_keys.add(dedup_key)
-
-            is_generated = self._is_local_generated(artist, title)
-            karaoke_url = None if is_generated else self._find_yt_karaoke_version(artist, title)
-
-            action_type = "play" if (is_generated or karaoke_url) else "generate"
-            final_url = karaoke_url if karaoke_url else f"https://www.youtube.com/watch?v={entry.get('id')}"
-
-            duration_sec = entry.get('duration', 0) or 0
-            mins = int(duration_sec // 60)
-            secs = int(duration_sec % 60)
-
-            results.append({
-                'id': entry.get('id'),
-                'url': final_url,
-                'title': title,
-                'artist': artist,
-                'duration': f"{mins}:{secs:02d}",
-                'thumbnail': entry.get('thumbnails', [{}])[-1].get('url', '') if entry.get('thumbnails') else '',
-                'action': action_type,
-                'is_generated': is_generated,
-                'is_existing_karaoke': bool(karaoke_url)
-            })
-
-        return results
+        song_dir = self.output_dir / get_folder_name(artist, title)
+        return (song_dir / "vocal.wav").exists() and (song_dir / "instrumental.wav").exists()
 
     def download_audio(self, query_or_url: str) -> str:
-        out_template = os.path.join(self.raw_dir, '%(id)s.%(ext)s')
-        ydl_opts = {
-            'format': 'bestaudio/best',
-            'outtmpl': out_template,
-            'postprocessors': [{
-                'key': 'FFmpegExtractAudio',
-                'preferredcodec': 'wav',
-                'preferredquality': '192',
+        out_template = os.path.join(self.raw_dir, "%(id)s.%(ext)s")
+        base_opts = {
+            "format": "bestaudio/best",
+            "outtmpl": out_template,
+            "postprocessors": [{
+                "key": "FFmpegExtractAudio",
+                "preferredcodec": "wav",
+                "preferredquality": "192",
             }],
-            'quiet': True,
-            'no_warnings': True,
+            "quiet": True,
+            "no_warnings": True,
         }
         if self.ffmpeg_path:
-            ydl_opts['ffmpeg_location'] = str(TOOLS_DIR)
+            base_opts["ffmpeg_location"] = str(TOOLS_DIR)
 
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            info = ydl.extract_info(query_or_url, download=True)
-            if 'entries' in info and info['entries']:
-                info = info['entries'][0]
-            video_id = info['id']
+        # Do not force the `tv` client. In current yt-dlp releases, YouTube can
+        # downgrade that request to `tv_downgraded` and return
+        # "The page needs to be reloaded" even for ordinary public videos.
+        # Start with yt-dlp's current default client negotiation, then use an
+        # anonymous fallback client if the first attempt cannot extract formats.
+        client_attempts = [
+            None,
+            {"youtube": {"player_client": ["android_vr"]}},
+            {"youtube": {"player_client": ["web_embedded"]}},
+        ]
 
-        return os.path.join(self.raw_dir, f"{video_id}.wav")
+        errors: list[str] = []
+        last_exc: Exception | None = None
+        for extractor_args in client_attempts:
+            ydl_opts = dict(base_opts)
+            if extractor_args:
+                ydl_opts["extractor_args"] = extractor_args
+            try:
+                with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                    info = ydl.extract_info(query_or_url, download=True)
+                    if "entries" in info and info["entries"]:
+                        info = info["entries"][0]
+                    video_id = info["id"]
+                return os.path.join(self.raw_dir, f"{video_id}.wav")
+            except Exception as exc:
+                last_exc = exc
+                errors.append(str(exc))
+                message = str(exc).casefold()
+                # Fallback only for YouTube extraction failures that are plausibly
+                # client-specific. Auth/private/geo errors should not be retried
+                # three times with identical semantics.
+                retryable = any(token in message for token in (
+                    "page needs to be reloaded",
+                    "no video formats found",
+                    "requested format is not available",
+                    "http error 403",
+                    "forbidden",
+                ))
+                if not retryable:
+                    raise
+
+        message = errors[-1] if errors else str(last_exc or "unknown yt-dlp error")
+        lower = message.casefold()
+        if "page needs to be reloaded" in lower:
+            raise RuntimeError(
+                'YouTube rejected the selected extraction clients ("The page needs '
+                'to be reloaded"). The app no longer forces the broken tv client and '
+                "tried yt-dlp's default client plus anonymous fallbacks. If this still "
+                "fails, the video/session likely needs a browser cookie or a current "
+                "yt-dlp JavaScript runtime/PO-token setup. Original error: " + message
+            ) from last_exc
+        if "403" in lower or "forbidden" in lower:
+            raise RuntimeError(
+                "YouTube rejected the audio download with HTTP 403 after trying "
+                "multiple yt-dlp clients. This video/session may require browser "
+                "cookies or a PO-token provider. Original error: " + message
+            ) from last_exc
+        raise RuntimeError("yt-dlp could not download the source audio: " + message) from last_exc
