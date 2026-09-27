@@ -1,0 +1,203 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>YTKaraokeUnlimited</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <div class="app-container" id="app-container">
+    <!-- Top Header / Search Bar -->
+    <header class="top-bar">
+      <div class="search-container">
+        <input type="text" id="search-input" placeholder="Search songs, artists or YouTube..." autocomplete="off">
+      </div>
+      <div class="controls-container">
+        <select id="separator-select" class="dropdown" title="Choose the stem separation model">
+          <option value="local:primary">Primary (Offline)</option>
+        </select>
+        <button id="search-btn" class="btn-search">Search</button>
+      </div>
+    </header>
+
+    <!-- Main Content Grid -->
+    <main class="main-content">
+      <!-- Left Panel (Queue / Search Results Dynamic Toggle) -->
+      <aside class="sidebar" id="sidebar">
+        <div class="sidebar-header">
+          <div class="header-title-group">
+            <h2 id="sidebar-title">Queue</h2>
+            <span id="item-count" class="badge">0</span>
+          </div>
+          <button id="btn-toggle-view" class="icon-btn" title="Toggle Queue / Search view" aria-label="Toggle Queue / Search view">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor">
+              <path d="M4 6h16v2H4zm0 5h16v2H4zm0 5h16v2H4z"/>
+            </svg>
+          </button>
+        </div>
+        <p id="sidebar-subtitle" class="sidebar-subtitle">Your upcoming songs</p>
+
+        <div id="list-container" class="list-container">
+          <div id="empty-state" class="empty-state">
+            <h3 id="empty-title">Queue is empty</h3>
+            <p id="empty-desc">Search for a song to fill this window.</p>
+          </div>
+          <ul id="items-list" class="items-list hidden"></ul>
+        </div>
+      </aside>
+
+      <!-- Right Panel (Canvas & Lyrics Viewport Area) -->
+      <section class="visualizer-container">
+        <div class="background-canvas"></div>
+        <div class="lyrics-viewport" id="lyrics-container"></div>
+
+        <button id="btn-toggle-sidebar" class="panel-toggle-btn" title="Hide queue and search panel" aria-label="Hide queue and search panel" aria-expanded="true">
+          <svg id="sidebar-toggle-icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M14 6l-6 6 6 6"/>
+          </svg>
+        </button>
+
+        <button id="btn-lyrics-settings" class="icon-btn floating-icon-btn" title="Lyrics settings" aria-label="Lyrics settings" aria-expanded="false">
+          <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 3v18M3 12h18"/>
+            <circle cx="12" cy="12" r="8"/>
+          </svg>
+        </button>
+
+        <div id="lyrics-settings-panel" class="settings-popover lyrics-settings-popover hidden" role="dialog" aria-label="Lyrics settings">
+          <div class="popover-header">
+            <div>
+              <strong>Lyrics</strong>
+              <span class="popover-subtitle" id="lyrics-source">No source loaded</span>
+            </div>
+            <button class="popover-close" id="btn-close-lyrics-settings" aria-label="Close lyrics settings">×</button>
+          </div>
+
+          <label class="setting-row">
+            <span>Display mode</span>
+            <select id="lyrics-display-mode" class="settings-select">
+              <option value="word">Word sync</option>
+              <option value="line">Line sync</option>
+              <option value="plain">Plain text</option>
+              <option value="off">Hide lyrics</option>
+            </select>
+          </label>
+
+          <label class="setting-row">
+            <span>Realignment</span>
+            <div class="inline-field">
+              <input id="lyrics-offset" class="settings-number" type="number" min="-50000" max="50000" step="10" value="0">
+              <span>ms</span>
+            </div>
+          </label>
+          <div class="setting-help">Positive values move lyrics later; negative values move them earlier. Changes apply live.</div>
+
+          <label class="checkbox-row">
+            <input id="lyrics-autoscroll" type="checkbox" checked>
+            <span>Follow the active line automatically</span>
+          </label>
+
+          <div class="editor-heading">
+            <span>Lyrics content</span>
+            <span class="editor-count" id="lyrics-editor-count">0 lines</span>
+          </div>
+          <textarea id="lyrics-editor" class="lyrics-editor" spellcheck="false" placeholder="No lyrics loaded."></textarea>
+          <div class="setting-help">Keep one line per timestamp when editing synced lyrics.</div>
+          <div id="lyrics-editor-status" class="setting-status" aria-live="polite"></div>
+          <div class="popover-actions">
+            <button id="btn-revert-lyrics" class="secondary-btn">Revert</button>
+            <button id="btn-apply-lyrics" class="primary-btn">Apply lyrics</button>
+          </div>
+        </div>
+
+        <canvas id="karaoke-canvas"></canvas>
+      </section>
+    </main>
+
+    <!-- Bottom Player Controls -->
+    <footer class="player-bar">
+      <div id="track-info" class="track-info">
+        <span class="title" id="track-title">No Track Selected</span>
+        <span class="artist" id="track-artist">Select a song to start</span>
+      </div>
+
+      <div class="player-controls">
+        <button id="btn-prev" class="ctrl-btn" title="Previous track" aria-label="Previous track">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor">
+            <path d="M6 6h2v12H6zm3.5 6l8.5 6V6z"/>
+          </svg>
+        </button>
+        <button id="btn-play" class="ctrl-btn play-btn" title="Play / Pause" aria-label="Play / Pause">
+          <svg id="play-icon" width="20" height="20" viewBox="0 0 24 24" fill="currentColor">
+            <path d="M8 5v14l11-7z"/>
+          </svg>
+        </button>
+        <button id="btn-next" class="ctrl-btn" title="Next track" aria-label="Next track">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor">
+            <path d="M6 18l8.5-6L6 6v12zM16 6v12h2V6h-2z"/>
+          </svg>
+        </button>
+      </div>
+
+      <div class="player-meta">
+        <span id="time-display">00:00 / 00:00</span>
+        <button id="btn-settings" class="icon-btn" title="Playback settings" aria-label="Playback settings" aria-expanded="false">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <circle cx="12" cy="12" r="3"></circle>
+            <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 1 1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 1 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"></path>
+          </svg>
+        </button>
+      </div>
+
+      <div id="playback-settings-panel" class="settings-popover playback-settings-popover hidden" role="dialog" aria-label="Playback settings">
+        <div class="popover-header">
+          <div>
+            <strong>Playback</strong>
+            <span class="popover-subtitle">Audio + live lyric sync</span>
+          </div>
+          <button class="popover-close" id="btn-close-playback-settings" aria-label="Close playback settings">×</button>
+        </div>
+
+        <label class="slider-setting">
+          <div class="slider-label">
+            <span>Playback speed</span>
+            <output id="speed-value">1.00×</output>
+          </div>
+          <input id="playback-speed" class="settings-range" type="range" min="0.5" max="1.5" step="0.01" value="1">
+        </label>
+
+        <label class="slider-setting">
+          <div class="slider-label">
+            <span>Pitch shift</span>
+            <output id="pitch-value">0 st</output>
+          </div>
+          <input id="playback-pitch" class="settings-range" type="range" min="-12" max="12" step="1" value="0">
+        </label>
+        <div class="setting-help">Pitch uses the browser's native media transform. Lyrics follow the actual media clock, so changing speed or pitch never desynchronizes the highlighted line.</div>
+
+        <div class="popover-actions">
+          <button id="btn-reset-playback" class="secondary-btn">Reset</button>
+        </div>
+      </div>
+
+      <div class="progress-row" aria-label="Track progress">
+        <span id="progress-current" class="progress-time">00:00</span>
+        <input
+          id="progress-seek"
+          class="progress-seek"
+          type="range"
+          min="0"
+          max="0"
+          step="0.01"
+          value="0"
+          disabled
+          aria-label="Seek through track"
+        >
+        <span id="progress-total" class="progress-time">00:00</span>
+      </div>
+    </footer>
+  </div>
+  <script src="script.js"></script>
+</body>
+</html>
