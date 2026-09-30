@@ -1,6 +1,6 @@
-# Karaoke Program — Search Pipeline Refactor
+# Karaoke Program
 
-This project is the uploaded karaoke program refactored around a dedicated search/resolution pipeline. The existing audio separation, lyrics, queue, and web UI are preserved.
+This project is intended for private Karaoke entertainment only and only for Songs that you own.
 
 ## Search flow
 
@@ -29,9 +29,8 @@ user query
 ## Install
 
 Use Python 3.10+ and install `requirements.txt`. `ytmusicapi` is used without authentication for public catalog search. YouTube search/download continues to use `yt-dlp`.
+Also download the recomended Separator Model(https://huggingface.co/Politrees/UVR_resources/blob/83719e1e624d07842f914d856722af6f463e88cb/models/MDXNet/Kim_Inst.onnx) and ffmpeg and put them into their appropriate files:
 
-## Notes
-
-The search layer does not download audio. `/api/search` returns a selected URL and flags such as `is_existing_karaoke`; `/api/process` continues to invoke the existing separation/lyrics pipeline.
-
-The karaoke resolver uses heuristic confidence thresholds. A low-confidence karaoke candidate is ignored, allowing the normal original-track processing path to run instead.
+bin/models/Primary/mdx_net.onnx
+bin/tools/ffmpeg.exe
+bin/tools/ffprobe.exe
