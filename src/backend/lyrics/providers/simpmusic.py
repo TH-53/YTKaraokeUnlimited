@@ -4,6 +4,7 @@ from typing import Optional
 import requests
 
 from ..models import LyricsLine, LyricsResult
+from ..wordsync import word_sync_ratio
 from .base import LyricsProvider, LyricsRequest
 from .lrclib import LRCLibProvider  # reuse the LRC line-parser, no need to duplicate it
 
@@ -46,7 +47,7 @@ class SimpMusicProvider(LyricsProvider):
         synced = payload.get("syncedLyrics") or payload.get("lyrics")
         plain = payload.get("plainLyrics") or payload.get("lyricsText") or ""
 
-        lines = LRCLibProvider._parse_lrc(synced) if synced else []
+        lines = LRCLibProvider._parse_lrc_any(synced) if synced else []
 
         if not lines and not plain:
             return None
@@ -61,4 +62,5 @@ class SimpMusicProvider(LyricsProvider):
             lines=lines,
             plain_text=plain if not lines else "",
             is_line_synced=bool(lines),
+            is_word_synced=bool(lines) and word_sync_ratio(lines) >= 0.8,
         )

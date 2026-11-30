@@ -32,7 +32,6 @@ import numpy as np
 import psutil
 import soundfile as sf
 import torch
-import torchaudio
 
 # Add PyTorch's bundled CUDA binaries to the Windows DLL search path.
 # ONNX Runtime itself is imported lazily so the official-package-only path and
@@ -185,6 +184,11 @@ class StemSeparator:
     }
 
     def __init__(self, tier: str = "primary"):
+        try:                                   # pip-installed CUDA libraries must be loadable before ORT opens a session
+            from .setup import accel
+            accel.preload_cuda_libs()
+        except Exception:                      # noqa: BLE001
+            pass
         import onnxruntime as ort
 
         tier_key = tier.lower()
@@ -207,32 +211,32 @@ class StemSeparator:
         self.model_path = str(model_file)
         self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
-        available_providers = ort.get_available_providers()
-        if "CUDAExecutionProvider" in available_providers and torch.cuda.is_available():
-            self.providers = [
-                (
-                    "CUDAExecutionProvider",
-                    {
-                        "device_id": 0,
-                        "arena_extend_strategy": "kNextPowerOfTwo",
-                        "gpu_mem_limit": 6 * 1024 * 1024 * 1024,
-                        "cudnn_conv_algo_search": "HEURISTIC",
-                    },
-                ),
-                "CPUExecutionProvider",
-            ]
-        else:
-            self.providers = ["CPUExecutionProvider"]
+        vram_total = None
+        if torch.cuda.is_available():
+            try:
+                vram_total = torch.cuda.mem_get_info()[1]
+            except Exception:                  # noqa: BLE001
+                pass
+        self.providers = choose_ort_providers(ort.get_available_providers(), torch.cuda.is_available(), vram_total)
+        self._cpu_fallback_used = False
 
+        def _open(providers):
+            opts = ort.SessionOptions()
+            if any((p[0] if isinstance(p, tuple) else p) == "DmlExecutionProvider" for p in providers):
+                opts.enable_mem_pattern = False                    # required by the DirectML provider
+                opts.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+            return ort.InferenceSession(self.model_path, sess_options=opts, providers=providers)
+
+        self._open_session = _open
         try:
-            self.session = ort.InferenceSession(self.model_path, providers=self.providers)
+            self.session = _open(self.providers)
         except Exception as exc:
             logging.warning(
-                "CUDA provider initialization failed (%s). Falling back strictly to CPUExecutionProvider.",
+                "GPU provider initialization failed (%s). Falling back strictly to CPUExecutionProvider.",
                 exc,
             )
             self.providers = ["CPUExecutionProvider"]
-            self.session = ort.InferenceSession(self.model_path, providers=self.providers)
+            self.session = _open(self.providers)
 
         active_provider = self.session.get_providers()[0]
         logging.info("Local stem separator '%s' loaded on provider: %s", self.tier, active_provider)
@@ -265,6 +269,10 @@ class StemSeparator:
             )
             return batch_size
 
+        if active_provider == "DmlExecutionProvider":
+            logging.info("Dynamic batching (DirectML): fixed small batch (VRAM cannot be probed) -> 2")
+            return 2
+
         free_ram_gb = psutil.virtual_memory().available / (1024**3)
         batch_size = max(1, int(free_ram_gb // 2.0 // concurrent_jobs))
         logging.info(
@@ -275,11 +283,25 @@ class StemSeparator:
         )
         return batch_size
 
+    def _run_batch(self, batch_data: np.ndarray) -> np.ndarray:
+        try:
+            return self.session.run(self.output_names, {self.input_name: batch_data})[0]
+        except Exception as exc:
+            if self.session.get_providers()[0] == "CPUExecutionProvider":
+                raise
+            logging.warning("GPU inference failed (%s); continuing on the CPU.", exc)
+            self.providers = ["CPUExecutionProvider"]
+            self.session = self._open_session(self.providers)
+            return self.session.run(self.output_names, {self.input_name: batch_data})[0]
+
     def separate_vocals(self, audio_path: str, vocal_out: str, instrumental_out: str) -> None:
         logging.info("Running local MDX-Net separation on: %s", audio_path)
 
-        waveform, sr = torchaudio.load(audio_path)
-        waveform = waveform.to(self.device)
+        # STFT / iSTFT / mixing run on the CPU on purpose: for a whole song they need several GB,
+        # which overflowed small GPUs (4 GB cards: "CUDA out of memory"). Only the ONNX model --
+        # processed in small batches -- uses the graphics card.
+        math_device = torch.device("cpu")
+        waveform, sr = _load_audio(audio_path, math_device)
 
         if waveform.shape[0] == 1:
             waveform = waveform.repeat(2, 1)
@@ -287,8 +309,7 @@ class StemSeparator:
             waveform = waveform[:2, :]
 
         if sr != 44100:
-            resampler = torchaudio.transforms.Resample(orig_freq=sr, new_freq=44100).to(self.device)
-            waveform = resampler(waveform)
+            waveform = _resample(waveform, sr, 44100)
             sr = 44100
 
         n_fft = 6144
@@ -296,7 +317,7 @@ class StemSeparator:
         dim_f = 3072
         dim_t = 256
 
-        window = torch.hann_window(n_fft, device=self.device)
+        window = torch.hann_window(n_fft, device=math_device)
         stft = torch.stft(
             waveform,
             n_fft=n_fft,
@@ -317,6 +338,7 @@ class StemSeparator:
             dim=0,
         )
 
+        del stft, stft_truncated
         pad_frames = (dim_t - (total_frames % dim_t)) % dim_t
         if pad_frames > 0:
             mix_spec = torch.nn.functional.pad(mix_spec, (0, pad_frames))
@@ -330,11 +352,11 @@ class StemSeparator:
 
         for index in range(0, num_chunks, batch_size):
             batch_data = chunks[index : index + batch_size].contiguous().cpu().numpy().astype(np.float32)
-            batch_output = self.session.run(self.output_names, {self.input_name: batch_data})[0]
+            batch_output = self._run_batch(batch_data)
             inst_chunks_list.append(batch_output)
 
         inst_chunks = np.concatenate(inst_chunks_list, axis=0)
-        inst_chunks_torch = torch.from_numpy(inst_chunks).to(self.device)
+        inst_chunks_torch = torch.from_numpy(inst_chunks)
         inst_spec = inst_chunks_torch.permute(1, 2, 0, 3).reshape(4, 3072, padded_frames)
         inst_spec = inst_spec[:, :, :total_frames]
 
@@ -366,16 +388,56 @@ class StemSeparator:
         )
 
 
+def _load_audio(path: str, device) -> tuple:
+    """Read an audio file as a (channels, samples) float32 tensor plus its sample rate.
+
+    Uses soundfile (always installed) instead of torchaudio.load: torchaudio >= 2.9 decodes
+    through torchcodec, which is not installed by default and needs matching FFmpeg libraries.
+    """
+    data, sr = sf.read(path, dtype="float32", always_2d=True)
+    return torch.from_numpy(np.ascontiguousarray(data.T)).to(device), int(sr)
+
+
+def _resample(waveform: "torch.Tensor", sr: int, target_sr: int) -> "torch.Tensor":
+    """Polyphase resampling without torchaudio."""
+    from math import gcd
+    from scipy.signal import resample_poly
+
+    g = gcd(int(sr), int(target_sr))
+    out = resample_poly(waveform.cpu().numpy(), target_sr // g, sr // g, axis=1)
+    return torch.from_numpy(np.ascontiguousarray(out, dtype=np.float32)).to(waveform.device)
+
+
+def choose_ort_providers(available, torch_cuda: bool, vram_total_bytes=None) -> list:
+    """Best ONNX Runtime providers for this machine, always ending with the CPU as safety net:
+    CUDA (NVIDIA) > DirectML (AMD / Intel / any DirectX 12 GPU on Windows) > CPU."""
+    if "CUDAExecutionProvider" in available and torch_cuda:
+        return [("CUDAExecutionProvider", {
+            "device_id": 0,
+            "arena_extend_strategy": "kNextPowerOfTwo",
+            "gpu_mem_limit": min(6 * 1024 * 1024 * 1024, int(vram_total_bytes * 0.7)) if vram_total_bytes else 6 * 1024 * 1024 * 1024,
+            "cudnn_conv_algo_search": "HEURISTIC",
+        }), "CPUExecutionProvider"]
+    if "DmlExecutionProvider" in available:
+        return [("DmlExecutionProvider", {"device_id": 0}), "CPUExecutionProvider"]
+    return ["CPUExecutionProvider"]
+
+
 class _OfficialSeparatorBackend:
     """One cached audio-separator instance for one official selection."""
 
     def __init__(self, selection: str):
+        try:                                   # audio-separator's torch code may call torchaudio.load (needs torchcodec)
+            from .setup.audio_compat import install_torchaudio_fallback
+            install_torchaudio_fallback()
+        except Exception:                      # noqa: BLE001
+            pass
         try:
             from audio_separator.separator import Separator
         except ImportError as exc:
             raise RuntimeError(
-                "Official audio-separator support is not installed. "
-                "Install the project's requirements first."
+                "Extra separation models are not installed. "
+                "Install \"More vocal-separation models\" under Settings -> Add-ons."
             ) from exc
 
         OFFICIAL_MODEL_DIR.mkdir(parents=True, exist_ok=True)

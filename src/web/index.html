@@ -5,8 +5,17 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>YTKaraokeUnlimited</title>
   <link rel="stylesheet" href="style.css">
+  <link rel="stylesheet" href="overload.css">
+  <link rel="stylesheet" href="features.css">
 </head>
 <body>
+  <!-- SVG displacement filter used by the Mental Overload glitch effect -->
+  <svg width="0" height="0" style="position:absolute" aria-hidden="true" focusable="false">
+    <filter id="ov-glitch" x="-5%" y="-5%" width="110%" height="110%">
+      <feTurbulence id="ov-turb" type="fractalNoise" baseFrequency="0 0.35" numOctaves="1" seed="2" result="n"/>
+      <feDisplacementMap id="ov-disp" in="SourceGraphic" in2="n" scale="0" xChannelSelector="R" yChannelSelector="G"/>
+    </filter>
+  </svg>
   <div class="app-container" id="app-container">
     <!-- Top Header / Search Bar -->
     <header class="top-bar">
@@ -22,9 +31,20 @@
         <select id="separator-select" class="dropdown" title="Choose the stem separation model">
           <option value="local:primary">Primary (Offline)</option>
         </select>
+        <div class="accuracy-control" title="Speed vs. accuracy: how much work is spent verifying lyrics, audio and timing">
+          <label for="accuracy-slider" class="accuracy-label">Quality: <span id="accuracy-label-text">Balanced</span></label>
+          <input id="accuracy-slider" type="range" min="0" max="2" step="1" value="1" list="accuracy-ticks" aria-label="Speed / accuracy">
+          <datalist id="accuracy-ticks"><option value="0" label="Fast"></option><option value="1" label="Balanced"></option><option value="2" label="Max"></option></datalist>
+        </div>
         <button id="search-btn" class="btn-search">Search</button>
+        <button id="btn-setup" class="btn-search" title="Settings, add-ons and accounts" aria-label="Settings">&#9881; Settings</button>
       </div>
     </header>
+
+    <!-- Settings dialog (content is built by setup.js) -->
+    <div id="setup-modal" class="setup-overlay hidden" role="dialog" aria-modal="true" aria-label="Settings">
+      <div class="setup-dialog" id="setup-dialog"></div>
+    </div>
 
     <!-- Main Content Grid -->
     <main class="main-content">
@@ -41,7 +61,16 @@
             </svg>
           </button>
         </div>
+        <div id="sidebar-tabs" class="sidebar-tabs" role="tablist" aria-label="Sidebar view">
+          <button type="button" role="tab" data-view="queue" class="active" aria-selected="true">Queue</button>
+          <button type="button" role="tab" data-view="search" aria-selected="false">Search</button>
+          <button type="button" role="tab" data-view="library" aria-selected="false">Library</button>
+        </div>
         <p id="sidebar-subtitle" class="sidebar-subtitle">Your upcoming songs</p>
+        <div id="library-toolbar" class="library-toolbar hidden">
+          <input id="library-filter" type="search" class="log-search" placeholder="Filter local songs..." autocomplete="off">
+          <button type="button" id="library-refresh" class="secondary-btn">Refresh</button>
+        </div>
 
         <div id="list-container" class="list-container">
           <div id="empty-state" class="empty-state">
@@ -55,7 +84,9 @@
       <!-- Right Panel (Canvas & Lyrics Viewport Area) -->
       <section class="visualizer-container">
         <div class="background-canvas"></div>
+        <canvas id="karaoke-canvas"></canvas>
         <div class="lyrics-viewport" id="lyrics-container"></div>
+        <div class="countdown hidden" id="lyrics-countdown" aria-hidden="true"><span></span><span></span><span></span></div>
 
         <button id="btn-toggle-sidebar" class="panel-toggle-btn" title="Hide queue and search panel" aria-label="Hide queue and search panel" aria-expanded="true">
           <svg id="sidebar-toggle-icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
@@ -80,6 +111,16 @@
           </div>
 
           <label class="setting-row">
+            <span>Style</span>
+            <select id="lyrics-style" class="settings-select">
+              <option value="stage">Karaoke Stage</option>
+              <option value="party">Party</option>
+              <option value="overload">Mental Overload</option>
+              <option value="stream">Streaming</option>
+            </select>
+          </label>
+
+          <label class="setting-row">
             <span>Display mode</span>
             <select id="lyrics-display-mode" class="settings-select">
               <option value="word">Word sync</option>
@@ -92,16 +133,91 @@
           <label class="setting-row">
             <span>Realignment</span>
             <div class="inline-field">
-              <input id="lyrics-offset" class="settings-number" type="number" min="-5000" max="5000" step="10" value="0">
+              <input id="lyrics-offset" class="settings-number" type="number" step="10" value="0">
               <span>ms</span>
             </div>
           </label>
           <div class="setting-help">Positive values move lyrics later; negative values move them earlier. Changes apply live.</div>
 
+          <div class="ov-only">
+            <label class="slider-setting">
+              <div class="slider-label">
+                <span>Overload intensity</span>
+                <output id="ov-level-value">5</output>
+              </div>
+              <input id="lyrics-ov-level" class="settings-range" type="range" min="1" max="5" step="1" value="5">
+            </label>
+            <label class="checkbox-row">
+              <input id="lyrics-ov-shake" type="checkbox" checked>
+              <span>Screen shake &amp; zoom pulses</span>
+            </label>
+            <label class="checkbox-row">
+              <input id="lyrics-ov-text" type="checkbox" checked>
+              <span>Banners, HUD &amp; ticker (text overlays)</span>
+            </label>
+            <label class="checkbox-row">
+              <input id="lyrics-ov-strobe" type="checkbox">
+              <span>Hard strobe (flashing warning). Off = at most 3 flashes per second</span>
+            </label>
+          </div>
+
           <label class="checkbox-row">
             <input id="lyrics-autoscroll" type="checkbox" checked>
-            <span>Follow the active line automatically</span>
+            <span>Follow the active line automatically (Streaming)</span>
           </label>
+          <label class="checkbox-row">
+            <input id="lyrics-show-bg" type="checkbox" checked>
+            <span>Show backing vocals separately</span>
+          </label>
+          <label class="checkbox-row">
+            <input id="lyrics-reactive" type="checkbox" checked>
+            <span>Music-reactive background</span>
+          </label>
+
+          <div class="editor-heading"><span>Line placement</span>
+            <button type="button" id="btn-reset-layout" class="link-btn">Reset</button></div>
+          <label class="slider-setting"><span class="slider-label">Active line position <output id="lyrics-line-anchor-value">default</output></span>
+            <input id="lyrics-line-anchor" class="settings-range" type="range" min="10" max="90" step="1" value="50"></label>
+          <div class="setting-row"><span>Lines before / after</span>
+            <span class="inline-field">
+              <input id="lyrics-ctx-before" class="settings-number" type="number" min="0" max="10" step="1" placeholder="auto" aria-label="Lines shown before the active line">
+              <input id="lyrics-ctx-after" class="settings-number" type="number" min="0" max="10" step="1" placeholder="auto" aria-label="Lines shown after the active line">
+            </span></div>
+          <label class="slider-setting"><span class="slider-label">Line spacing <output id="lyrics-line-spacing-value">1.00×</output></span>
+            <input id="lyrics-line-spacing" class="settings-range" type="range" min="0.4" max="2.5" step="0.05" value="1"></label>
+          <label class="slider-setting"><span class="slider-label">Max line width <output id="lyrics-line-width-value">100%</output></span>
+            <input id="lyrics-line-width" class="settings-range" type="range" min="40" max="100" step="1" value="100"></label>
+          <label class="slider-setting"><span class="slider-label">Scroll / fade speed <output id="lyrics-line-transition-value">400 ms</output></span>
+            <input id="lyrics-line-transition" class="settings-range" type="range" min="0" max="1500" step="50" value="400"></label>
+          <p class="setting-help">Position 50 and "auto" are the built-in layout. Applies live.</p>
+
+          <div class="editor-heading"><span>Romanisation &amp; letters</span></div>
+          <label class="checkbox-row">
+            <input id="lyrics-force-rom" type="checkbox">
+            <span>Force romanisation (Latin reading of non-Latin lyrics)</span>
+          </label>
+          <div class="setting-row"><span>Show romanisation</span>
+            <select id="lyrics-rom-mode" class="settings-select">
+              <option value="alongside">Below the original</option>
+              <option value="replace">Instead of the original</option>
+            </select></div>
+          <p class="setting-help" id="lyrics-rom-status"></p>
+          <label class="checkbox-row">
+            <input id="lyrics-letter-sync" type="checkbox">
+            <span>Letter-by-letter highlighting (word sync mode)</span>
+          </label>
+          <div class="setting-row"><span>Letter style</span>
+            <select id="lyrics-letter-style" class="settings-select">
+              <option value="glide">Glide (smooth fill)</option>
+              <option value="snap">Snap (letter by letter)</option>
+            </select></div>
+
+          <div class="popover-actions refetch-row">
+            <select id="lyrics-provider-select" class="settings-select" title="Which lyrics source to ask for this song">
+              <option value="auto">Auto (Settings order)</option>
+            </select>
+            <button id="btn-refetch-lyrics" class="secondary-btn">Search lyrics again</button>
+          </div>
 
           <div class="editor-heading">
             <span>Lyrics content</span>
@@ -116,7 +232,6 @@
           </div>
         </div>
 
-        <canvas id="karaoke-canvas"></canvas>
       </section>
     </main>
 
@@ -147,6 +262,10 @@
 
       <div class="player-meta">
         <span id="time-display">00:00 / 00:00</span>
+        <button id="btn-logs" class="icon-btn log-btn" title="Program log (Ctrl+Shift+L)" aria-label="Program log" aria-expanded="false">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 5h16M4 10h16M4 15h10M4 20h7"/></svg>
+          <span id="log-badge" class="log-badge hidden">0</span>
+        </button>
         <button id="btn-settings" class="icon-btn" title="Playback settings" aria-label="Playback settings" aria-expanded="false">
           <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
             <circle cx="12" cy="12" r="3"></circle>
@@ -203,6 +322,14 @@
       </div>
     </footer>
   </div>
+  <aside id="log-drawer" class="log-drawer hidden" aria-label="Program log"></aside>
+
+  <script src="logs.js"></script>
+  <script src="overload.js"></script>
   <script src="script.js"></script>
+  <script src="splitbutton.js"></script>
+  <script src="lyrics-extras.js"></script>
+  <script src="library.js"></script>
+  <script src="setup.js"></script>
 </body>
 </html>

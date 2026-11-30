@@ -6,3 +6,10 @@ repomix-old.xml
 
 !models/Primary/.gitkeep
 !tools/.gitkeep
+# local runtime data
+.venv/
+components/
+config/
+logs/
+bin/
+runtime/

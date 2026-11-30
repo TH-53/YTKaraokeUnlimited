@@ -1,4 +1,5 @@
-const API_BASE = "http://127.0.0.1:8000/api";
+const API_BASE = `${location.origin}/api`;          // same server that served this page, whatever port it got
+setInterval(() => fetch(`${API_BASE}/ping`).catch(() => {}), 5000);   // lets the app notice a closed browser tab
 const SETTINGS_KEY = "ytkaraoke-unlimited.ui-settings.v1";
 const SIDEBAR_KEY = "ytkaraoke-unlimited.sidebar-collapsed";
 
@@ -6,6 +7,9 @@ class KaraokeApp {
   constructor() {
     this.audio = new Audio();
     this.audio.preload = "auto";
+    // Optional second element: the separated vocal stem, mixed back in when "Hear vocals" is on.
+    this.vocalAudio = new Audio();
+    this.vocalAudio.preload = "auto";
     this.audio.preservesPitch = true;
     this.audio.webkitPreservesPitch = true;
 
@@ -16,6 +20,10 @@ class KaraokeApp {
     this.activeLineIndex = -1;
     this.animationFrameId = null;
     this.userSeeking = false;
+    this._layoutKey = "";
+    this._audioCtx = null;
+    this._analyser = null;
+    this._canvasDirty = false;
 
     this.queue = [];
     this.currentTrackIndex = -1;
@@ -35,16 +43,30 @@ class KaraokeApp {
       pitch: 0,
       lyricsOffsetMs: 0,
       lyricsMode: "word",
-      lyricsAutoscroll: true
+      lyricsAutoscroll: true,
+      lyricsStyle: "stage",
+      showBackground: true,
+      reactiveBg: true,
+      accuracyTier: 1,         // 0 Fast, 1 Balanced, 2 Maximum Accuracy
+      vocalsAudible: false,    // play the separated vocal stem along with the instrumental
+      vocalVolume: 0.5,
+      ovLevel: 5,
+      ovShake: true,
+      ovText: true,
+      ovStrobe: false
     };
 
     this.initDOM();
+    this._ov = typeof window.OverloadFX === "function" ? new window.OverloadFX(this) : null;
     this.loadSavedSettings();
     this.initEventListeners();
+    this.initLyricsExtras();          // lyrics-extras.js: line placement, romanisation, letter sync, persistence
     this.applySidebarState();
     this.applyPlaybackSettings();
     this.applyLyricsSettings();
-    this.loadSeparatorOptions();
+    // Stored settings (config/settings.json) win over this browser's copy; the separator list is
+    // loaded afterwards so the saved separator can be selected.
+    this.hydrateSettingsFromBackend().finally(() => this.loadSeparatorOptions());
   }
 
   initDOM() {
@@ -54,6 +76,8 @@ class KaraokeApp {
     this.searchInput = document.getElementById("search-input");
     this.modeTabs = Array.from(document.querySelectorAll(".mode-tab"));
     this.separatorSelect = document.getElementById("separator-select");
+    this.accuracySlider = document.getElementById("accuracy-slider");
+    this.accuracyLabel = document.getElementById("accuracy-label-text");
     this.sidebarTitle = document.getElementById("sidebar-title");
     this.sidebarSubtitle = document.getElementById("sidebar-subtitle");
     this.itemCount = document.getElementById("item-count");
@@ -84,6 +108,20 @@ class KaraokeApp {
     this.lyricsDisplayMode = document.getElementById("lyrics-display-mode");
     this.lyricsOffset = document.getElementById("lyrics-offset");
     this.lyricsAutoscroll = document.getElementById("lyrics-autoscroll");
+    this.lyricsStyleSelect = document.getElementById("lyrics-style");
+    this.lyricsShowBg = document.getElementById("lyrics-show-bg");
+    this.lyricsReactive = document.getElementById("lyrics-reactive");
+    this.lyricsOvLevel = document.getElementById("lyrics-ov-level");
+    this.lyricsOvLevelValue = document.getElementById("ov-level-value");
+    this.lyricsOvShake = document.getElementById("lyrics-ov-shake");
+    this.lyricsOvStrobe = document.getElementById("lyrics-ov-strobe");
+    this.lyricsOvText = document.getElementById("lyrics-ov-text");
+    this.btnRefetchLyrics = document.getElementById("btn-refetch-lyrics");
+    this.lyricsProviderSelect = document.getElementById("lyrics-provider-select");
+    this.countdownEl = document.getElementById("lyrics-countdown");
+    this.visualizerEl = document.querySelector(".visualizer-container");
+    this.canvas = document.getElementById("karaoke-canvas");
+    this.canvasCtx = this.canvas ? this.canvas.getContext("2d") : null;
     this.lyricsSourceEl = document.getElementById("lyrics-source");
     this.lyricsEditor = document.getElementById("lyrics-editor");
     this.lyricsEditorCount = document.getElementById("lyrics-editor-count");
@@ -103,6 +141,17 @@ class KaraokeApp {
 
   initEventListeners() {
     this.searchBtn.addEventListener("click", () => this.executeSearch());
+    this.setupVocalMirror();
+    this.loadProviderOptions();
+
+    if (this.accuracySlider) {
+      this.renderAccuracyTier();
+      this.accuracySlider.addEventListener("input", () => {
+        this.settings.accuracyTier = Number(this.accuracySlider.value);
+        this.renderAccuracyTier();
+        this.saveSettings();
+      });
+    }
 
     this.searchInput.addEventListener("keydown", (e) => {
       if (e.key === "Enter") {
@@ -112,17 +161,15 @@ class KaraokeApp {
     });
 
     this.btnToggleView.addEventListener("click", () => {
-      this.viewMode = this.viewMode === "queue" ? "search" : "queue";
-      if (this.viewMode === "queue") {
-        this.renderQueueView();
-      } else {
-        this.renderCurrentSearchView();
-      }
+      // queue <-> search as before; from the Library tab it goes back to the queue
+      this.setSidebarView(this.viewMode === "queue" ? "search" : "queue");
     });
 
     this.modeTabs.forEach((tab) => {
       tab.addEventListener("click", () => {
         this.searchMode = tab.dataset.mode;
+        this.settings.searchMode = this.searchMode;
+        this.saveSettings();
         this.modeTabs.forEach((t) => {
           const active = t === tab;
           t.classList.toggle("active", active);
@@ -156,6 +203,7 @@ class KaraokeApp {
     this.audio.addEventListener("timeupdate", () => this.updateProgressBar());
 
     this.audio.addEventListener("play", () => {
+      this.ensureAudioGraph();
       this.updatePlayIcon(true);
       this.startSyncLoop();
     });
@@ -191,15 +239,62 @@ class KaraokeApp {
       this.settings.lyricsMode = this.lyricsDisplayMode.value;
       this.saveSettings();
       this.applyLyricsSettings();
+      if (this.settings.letterSync) this.refreshLyricsDisplay();   // letters are only built in word-sync mode
     });
 
     this.lyricsOffset.addEventListener("input", () => {
       const value = Number(this.lyricsOffset.value);
-      this.settings.lyricsOffsetMs = Number.isFinite(value) ? Math.max(-5000, Math.min(5000, value)) : 0;
+      this.settings.lyricsOffsetMs = Number.isFinite(value) ? value : 0;
       this.lyricsOffset.value = this.settings.lyricsOffsetMs;
       this.saveSettings();
+      this.saveTrackOffset();
+      this._layoutKey = "";
       this.syncStep();
     });
+
+    this.lyricsStyleSelect.addEventListener("change", () => {
+      this.settings.lyricsStyle = this.lyricsStyleSelect.value;
+      this.saveSettings();
+      this.applyLyricsSettings();
+    });
+
+    this.lyricsOvLevel.addEventListener("input", () => {
+      this.settings.ovLevel = this.clamp(Number(this.lyricsOvLevel.value) || 5, 1, 5);
+      this.lyricsOvLevelValue.textContent = String(this.settings.ovLevel);
+      this.saveSettings();
+      if (this._ov) this._ov.syncSettings();
+    });
+    this.lyricsOvShake.addEventListener("change", () => {
+      this.settings.ovShake = this.lyricsOvShake.checked;
+      this.saveSettings();
+      if (this._ov) this._ov.syncSettings();
+    });
+    this.lyricsOvText.addEventListener("change", () => {
+      this.settings.ovText = this.lyricsOvText.checked;
+      this.saveSettings();
+      if (this._ov) this._ov.syncSettings();
+    });
+    this.lyricsOvStrobe.addEventListener("change", () => {
+      this.settings.ovStrobe = this.lyricsOvStrobe.checked;
+      this.saveSettings();
+      if (this._ov) this._ov.syncSettings();
+    });
+
+    this.lyricsShowBg.addEventListener("change", () => {
+      this.settings.showBackground = this.lyricsShowBg.checked;
+      this.saveSettings();
+      this.applyLyricsSettings();
+    });
+
+    this.lyricsReactive.addEventListener("change", () => {
+      this.settings.reactiveBg = this.lyricsReactive.checked;
+      this.saveSettings();
+      this.applyLyricsSettings();
+    });
+
+    this.btnRefetchLyrics.addEventListener("click", () => this.refetchLyrics());
+
+    window.addEventListener("resize", () => { if (this.canvas) this.resizeVisualCanvas(); });
 
     this.lyricsAutoscroll.addEventListener("change", () => {
       this.settings.lyricsAutoscroll = this.lyricsAutoscroll.checked;
@@ -252,6 +347,67 @@ class KaraokeApp {
     });
   }
 
+  // ---- vocal stem playback (Settings -> Playback) ----
+  setupVocalMirror() {
+    const m = this.audio, v = this.vocalAudio;
+    const active = () => this.settings.vocalsAudible && !!v.getAttribute("src");
+    m.addEventListener("play", () => {
+      if (!active()) return;
+      v.currentTime = m.currentTime;
+      v.play().catch(() => { /* needs a user gesture once; the play button counts */ });
+    });
+    m.addEventListener("pause", () => v.pause());
+    m.addEventListener("ended", () => v.pause());
+    m.addEventListener("seeking", () => { if (v.getAttribute("src")) v.currentTime = m.currentTime; });
+    m.addEventListener("ratechange", () => { v.playbackRate = m.playbackRate; });
+    m.addEventListener("timeupdate", () => {
+      if (active() && !v.paused && Math.abs(v.currentTime - m.currentTime) > 0.15) v.currentTime = m.currentTime;
+    });
+    this.applyVocalSettings();
+  }
+
+  applyVocalSettings() {
+    const v = this.vocalAudio;
+    v.volume = this.clamp(Number(this.settings.vocalVolume) || 0, 0, 1);
+    v.muted = !this.settings.vocalsAudible;
+    if (!v.getAttribute("src")) return;
+    if (this.settings.vocalsAudible && !this.audio.paused) {
+      v.currentTime = this.audio.currentTime;
+      v.playbackRate = this.audio.playbackRate;
+      v.play().catch(() => {});
+    } else {
+      v.pause();
+    }
+  }
+
+  setVocalsAudible(on) {
+    this.settings.vocalsAudible = !!on;
+    this.saveSettings();
+    this.applyVocalSettings();
+  }
+
+  setVocalVolume(value) {
+    this.settings.vocalVolume = this.clamp(Number(value) || 0, 0, 1);
+    this.saveSettings();
+    this.applyVocalSettings();
+  }
+
+  setAccuracyTier(tier) {
+    this.settings.accuracyTier = this.clamp(Math.round(Number(tier)), 0, 2);
+    this.saveSettings();
+    if (this.accuracySlider) this.renderAccuracyTier();
+  }
+
+  static get ACCURACY_LABELS() {
+    return ["Fast", "Balanced", "Maximum Accuracy"];
+  }
+
+  renderAccuracyTier() {
+    const tier = this.settings.accuracyTier;
+    this.accuracySlider.value = String(tier);
+    this.accuracyLabel.textContent = this.constructor.ACCURACY_LABELS[tier] || "Balanced";
+  }
+
   clamp(value, min, max) {
     return Math.min(max, Math.max(min, value));
   }
@@ -268,11 +424,23 @@ class KaraokeApp {
 
     this.settings.speed = this.clamp(Number(this.settings.speed) || 1, 0.5, 1.5);
     this.settings.pitch = this.clamp(Number(this.settings.pitch) || 0, -12, 12);
-    this.settings.lyricsOffsetMs = this.clamp(Number(this.settings.lyricsOffsetMs) || 0, -5000, 5000);
+    this.settings.lyricsOffsetMs = Number(this.settings.lyricsOffsetMs) || 0;
     if (!["word", "line", "plain", "off"].includes(this.settings.lyricsMode)) {
       this.settings.lyricsMode = "word";
     }
     this.settings.lyricsAutoscroll = this.settings.lyricsAutoscroll !== false;
+    if (!["stage", "party", "overload", "stream"].includes(this.settings.lyricsStyle)) {
+      this.settings.lyricsStyle = "stage";
+    }
+    this.settings.accuracyTier = this.clamp(Math.round(Number(this.settings.accuracyTier)), 0, 2);
+    if (Number.isNaN(this.settings.accuracyTier)) this.settings.accuracyTier = 1;
+    this.settings.ovLevel = this.clamp(Number(this.settings.ovLevel) || 5, 1, 5);
+    this.settings.ovShake = this.settings.ovShake !== false;
+    this.settings.ovText = this.settings.ovText !== false;
+    this.settings.ovStrobe = this.settings.ovStrobe === true;
+    this.settings.showBackground = this.settings.showBackground !== false;
+    this.settings.reactiveBg = this.settings.reactiveBg !== false;
+    this.settings.lyricsOffsetMs = 0;   // offsets are remembered per track now
   }
 
   saveSettings() {
@@ -281,6 +449,7 @@ class KaraokeApp {
     } catch (err) {
       // Settings persistence is optional; never block playback.
     }
+    this.queueBackendSave();          // the durable copy (config/settings.json)
   }
 
   applySidebarState() {
@@ -318,6 +487,8 @@ class KaraokeApp {
       } catch (err) {
         // Ignore storage failures.
       }
+      this.settings.sidebarCollapsed = collapsed;
+      this.saveSettings();
     }
   }
 
@@ -361,6 +532,8 @@ class KaraokeApp {
       this.audio.preservesPitch = preservePitch;
       this.audio.webkitPreservesPitch = preservePitch;
       this.audio.mozPreservesPitch = preservePitch;
+      this.vocalAudio.preservesPitch = preservePitch;
+      this.vocalAudio.webkitPreservesPitch = preservePitch;
     } catch (err) {
       // Some embedded webviews expose only one of these vendor properties.
     }
@@ -380,8 +553,108 @@ class KaraokeApp {
     this.lyricsDisplayMode.value = this.settings.lyricsMode;
     this.lyricsOffset.value = this.settings.lyricsOffsetMs;
     this.lyricsAutoscroll.checked = this.settings.lyricsAutoscroll;
+    this.lyricsStyleSelect.value = this.settings.lyricsStyle;
+    this.lyricsShowBg.checked = this.settings.showBackground;
+    this.lyricsReactive.checked = this.settings.reactiveBg;
+    this.lyricsOvLevel.value = this.settings.ovLevel;
+    this.lyricsOvLevelValue.textContent = String(this.settings.ovLevel);
+    this.lyricsOvShake.checked = this.settings.ovShake;
+    this.lyricsOvStrobe.checked = this.settings.ovStrobe;
+    this.lyricsOvText.checked = this.settings.ovText;
+    this.lyricsSettingsPanel.dataset.style = this.settings.lyricsStyle;
+    if (this._ov) {
+      this._ov.syncSettings();
+      this._ov.setActive(this.settings.lyricsStyle === "overload");
+    }
     this.lyricsContainer.dataset.mode = this.settings.lyricsMode;
+    this.lyricsContainer.dataset.style = this.settings.lyricsStyle;
+    this.visualizerEl.dataset.style = this.settings.lyricsStyle;
+    this.visualizerEl.classList.toggle("hide-bg-vocals", !this.settings.showBackground);
+    if (this.applyLineLayout) this.applyLineLayout();
+    this._layoutKey = "";
     this.syncStep();
+  }
+
+  trackOffsetKey() {
+    const track = this.queue[this.currentTrackIndex];
+    if (!track) return "";
+    return `ytkaraoke-offset:${track.id || `${track.artist || ""}|${track.title || ""}`}`;
+  }
+
+  saveTrackOffset() {
+    const key = this.trackOffsetKey();
+    if (!key) return;
+    try { localStorage.setItem(key, String(this.settings.lyricsOffsetMs)); } catch (err) { /* optional */ }
+  }
+
+  loadTrackOffset() {
+    const key = this.trackOffsetKey();
+    let value = 0;
+    try {
+      const stored = key ? Number(localStorage.getItem(key)) : 0;
+      value = Number.isFinite(stored) ? stored : 0;
+    } catch (err) { /* optional */ }
+    this.settings.lyricsOffsetMs = value;
+    this.lyricsOffset.value = this.settings.lyricsOffsetMs;
+  }
+
+  summarizeAttempts(processing) {
+    const attempts = (processing && processing.lyrics_attempts) || [];
+    if (!attempts.length) return "";
+    const mark = { accepted: "✓", rejected: "✗", low_score: "✗", no_result: "–", unavailable: "–", error: "!" };
+    return "Tried: " + attempts.map((a) => `${a.provider} ${mark[a.status] || ""}`).join(", ");
+  }
+
+  async loadProviderOptions() {
+    if (!this.lyricsProviderSelect) return;
+    try {
+      const data = await (await fetch(`${API_BASE}/settings`)).json();
+      const current = this.lyricsProviderSelect.value || "auto";
+      this.lyricsProviderSelect.innerHTML = '<option value="auto">Auto (Settings order)</option>' +
+        data.lyrics_providers.map((p) => `<option value="${p.id}">${p.label}${p.needs_login ? " (login needed)" : ""}</option>`).join("");
+      this.lyricsProviderSelect.value = [...this.lyricsProviderSelect.options].some((o) => o.value === current) ? current : "auto";
+    } catch (err) { /* settings endpoint not reachable yet */ }
+  }
+
+  async refetchLyrics() {
+    const track = this.queue[this.currentTrackIndex];
+    if (!track) return;
+    const original = this.btnRefetchLyrics.textContent;
+    this.btnRefetchLyrics.disabled = true;
+    this.btnRefetchLyrics.textContent = "Searching...";
+    try {
+      const response = await fetch(`${API_BASE}/refetch-lyrics`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          url: track.url,
+          artist: track.artist,
+          title: track.title,
+          duration_seconds: track.duration_seconds,
+          separator_selection: track.separator_selection,
+          is_existing_karaoke: !!track.is_existing_karaoke,
+          accuracy_tier: this.settings.accuracyTier,
+          original_url: track.original_url || null,
+          provider: this.lyricsProviderSelect ? this.lyricsProviderSelect.value : "auto",
+          force_romanization: !!this.settings.forceRomanization
+        })
+      });
+      if (!response.ok) {
+        const failure = await response.json().catch(() => ({}));
+        throw new Error(failure.error || "Lyrics search failed");
+      }
+      track.lyrics = await response.json();
+      this.clearLyricsOverride();
+      this.parseAndRenderLyrics(track.lyrics);
+      this.updateLyricsEditorState(`Loaded from ${track.lyrics.source || "no source"}. ${this.summarizeAttempts(track.lyrics.processing)}`);
+    } catch (err) {
+      console.error(err);
+      window.appLog && window.appLog.error("fetch", `Lyrics refetch failed: ${err.message || err}`);
+      this.updateLyricsEditorState(err.message || "Lyrics search failed");
+    } finally {
+      this.btnRefetchLyrics.disabled = false;
+      this.btnRefetchLyrics.textContent = original;
+    }
   }
 
   async loadSeparatorOptions() {
@@ -390,7 +663,7 @@ class KaraokeApp {
       if (!response.ok) throw new Error("Could not load separator options");
 
       const payload = await response.json();
-      const previousValue = this.separatorSelect.value;
+      const previousValue = this.settings.separator || this.separatorSelect.value;
       this.separatorSelect.innerHTML = "";
 
       const grouped = new Map();
@@ -464,6 +737,8 @@ class KaraokeApp {
     const query = this.searchInput.value.trim();
     if (query.length > 0) {
       this.viewMode = "search";
+      this.syncSidebarTabs();
+      window.appLog && window.appLog.info("fetch", `Search (${this.searchMode}): "${query}"`);
       this.triggerSearch(query);
     }
   }
@@ -492,7 +767,7 @@ class KaraokeApp {
     } catch (err) {
       console.error("Search error:", err);
       this.emptyTitle.textContent = "Search failed";
-      this.emptyDesc.textContent = "Ensure backend server is active at 127.0.0.1:8000";
+      this.emptyDesc.textContent = "Ensure backend server is active (restart the program if this stays)";
     }
   }
 
@@ -522,6 +797,7 @@ class KaraokeApp {
 
   renderArtistCandidates(candidates) {
     this.lastArtistCandidates = candidates;
+    this.syncSidebarTabs();
     this.sidebarTitle.textContent = "Select an artist";
     this.itemCount.textContent = candidates.length;
     this.itemsList.innerHTML = "";
@@ -585,12 +861,13 @@ class KaraokeApp {
     } catch (err) {
       console.error("Artist songs error:", err);
       this.emptyTitle.textContent = "Couldn't load songs";
-      this.emptyDesc.textContent = "Ensure backend server is active at 127.0.0.1:8000";
+      this.emptyDesc.textContent = "Ensure backend server is active (restart the program if this stays)";
     }
   }
 
   renderSearchResults(results) {
     const artistName = this.viewingArtist && this.viewingArtist.name;
+    this.syncSidebarTabs();
     this.sidebarTitle.textContent = artistName ? `Songs by ${artistName}` : "Search Results";
     this.sidebarSubtitle.textContent = artistName
       ? "From this artist's YouTube Music catalog"
@@ -646,24 +923,8 @@ class KaraokeApp {
       `;
       leftBlock.appendChild(details);
 
-      const btn = document.createElement("button");
-      btn.style.padding = "8px 16px";
-      btn.style.borderRadius = "6px";
-      btn.style.border = "none";
-      btn.style.cursor = "pointer";
-      btn.style.fontWeight = "bold";
-
-      if (item.action === "play") {
-        btn.textContent = "Play";
-        btn.style.backgroundColor = "#2e7d32";
-        btn.style.color = "#ffffff";
-      } else {
-        btn.textContent = "Queue";
-        btn.style.backgroundColor = "#3d3d3d";
-        btn.style.color = "#ffffff";
-      }
-
-      btn.addEventListener("click", () => this.handleSongAction(item));
+      // Split button: Generate / Play / Refetch (see splitbutton.js, songSplitButton())
+      const btn = this.songSplitButton(item).el;
 
       card.appendChild(leftBlock);
       card.appendChild(btn);
@@ -686,11 +947,13 @@ class KaraokeApp {
   maybeCheckKaraoke(item, card) {
     if (!item.karaoke_check_pending) return;
 
-    fetch(`${API_BASE}/karaoke-check?artist=${encodeURIComponent(item.artist)}&title=${encodeURIComponent(item.title)}`)
+    const durationParam = item.duration_seconds ? `&duration=${encodeURIComponent(item.duration_seconds)}` : "";
+    fetch(`${API_BASE}/karaoke-check?artist=${encodeURIComponent(item.artist)}&title=${encodeURIComponent(item.title)}${durationParam}&tier=${this.settings.accuracyTier}`)
       .then((res) => (res.ok ? res.json() : null))
       .then((data) => {
         item.karaoke_check_pending = false;
         if (!data || !data.found) return;
+        item.original_url = item.original_url || item.url;   // keep the studio track for verification
         item.url = data.url;
         item.action = "play";
         item.is_existing_karaoke = true;
@@ -704,11 +967,7 @@ class KaraokeApp {
 
   refreshResultCard(card, item) {
     if (!card.isConnected) return; // the list may have re-rendered since the check started
-    const btn = card.querySelector("button");
-    if (btn) {
-      btn.textContent = "Play";
-      btn.style.backgroundColor = "#2e7d32";
-    }
+    if (item._split) item._split.refresh();      // the "karaoke found" highlight lives in the split button
     const details = card.querySelector(".search-result-details");
     if (details && !details.querySelector(".result-badge-karaoke")) {
       const badge = document.createElement("div");
@@ -718,61 +977,191 @@ class KaraokeApp {
     }
   }
 
-  async handleSongAction(item) {
-    const separatorSelection = this.separatorSelect.value || "local:primary";
-    const separatorLabel = this.selectedSeparatorLabel();
+  // ---- split button helpers (Generate / Play / Refetch) --------------------------------
+  songKey(artist, title) {
+    return `${String(artist || "").trim().toLowerCase()}|${String(title || "").trim().toLowerCase()}`;
+  }
+
+  findQueueTrack(item) {
+    const key = this.songKey(item.artist, item.title);
+    const sel = item.separator_selection || null;
+    return this.queue.find((t) => this.songKey(t.artist, t.title) === key &&
+      (!sel || !t.separator_selection || t.separator_selection === sel)) || null;
+  }
+
+  // What each action may do right now. `primary` is what the main half of the button does.
+  songActionState(item) {
+    const existing = this.findQueueTrack(item);
+    const working = !!item._busy || (!!existing && existing.status === "processing");
+    const ready = !!existing && existing.status === "ready";
+    const playable = ready || !!item.is_generated;
+    const disabled = {};
+    if (!playable) disabled.play = "Not generated yet. Use Generate first.";
+    return {
+      primary: playable ? "play" : "generate",
+      busy: working, busyLabel: "Working...", busyReason: "This song is being processed.",
+      disabled,
+      hot: !!item.is_existing_karaoke && !playable,        // a ready-made karaoke version was found
+    };
+  }
+
+  songSplitButton(item, extraActions) {
+    const sb = window.SplitButton.create({
+      actions: [
+        { id: "generate", label: "Generate", hint: "Download, separate and fetch lyrics (reuses a local copy)" },
+        { id: "play", label: "Play", hint: "Play the ready song without regenerating" },
+        { id: "refetch", label: "Refetch", hint: "Skip the local copy and fetch the lyrics fresh" },
+      ],
+      getState: () => this.songActionState(item),
+      onSelect: (action) => this.runSongAction(action, item),
+    });
+    item._split = sb;
+    this._splits = this._splits || new Set();
+    this._splits.add(sb);
+    return sb;
+  }
+
+  refreshSplitButtons() {
+    (this._splits || new Set()).forEach((sb) => {
+      if (!sb.el.isConnected) this._splits.delete(sb);
+      else sb.refresh();
+    });
+  }
+
+  runSongAction(action, item) {
+    if (action === "play") return this.playSongItem(item);
+    return this.handleSongAction(item, { mode: action === "refetch" ? "refetch" : "generate" });
+  }
+
+  // Play: never starts the pipeline. Resumes/starts a ready queue entry, or loads the local copy.
+  async playSongItem(item) {
+    const existing = this.findQueueTrack(item);
+    if (existing && existing.status === "ready") {
+      const index = this.queue.indexOf(existing);
+      if (index === this.currentTrackIndex) {
+        if (this.audio.paused) this.audio.play().catch((err) => console.warn("Playback could not start:", err));
+        window.appLog && window.appLog.info("playback", `Resume: ${existing.artist} - ${existing.title}`);
+      } else {
+        this.playTrackAtIndex(index);
+      }
+      return;
+    }
+    if (item.is_generated && this.library) return this.library.playLocal(item);
+    this.showToast("Nothing to play yet. Use Generate first.", "warn");
+  }
+
+  async handleSongAction(item, opts = {}) {
+    const refetch = opts.mode === "refetch";
+    const existing = this.findQueueTrack(item);
+    if (item._busy || (existing && existing.status === "processing")) {
+      this.showToast("This song is already being processed.", "warn");
+      return;
+    }
+    item._busy = true;
+    const separatorSelection = item.separator_selection || this.separatorSelect.value || "local:primary";
+    const separatorLabel = item.separator_label || this.selectedSeparatorLabel();
     this.emptyTitle.textContent = "Processing Track...";
     this.emptyDesc.textContent = item.is_existing_karaoke
       ? "Downloading existing karaoke track & fetching lyrics..."
       : `Separating stems & aligning lyrics (${separatorLabel})`;
 
-    const queuedTrack = {
-      ...item,
-      status: "processing",
-      separator_selection: separatorSelection,
-      separator_label: item.is_existing_karaoke ? "Existing Karaoke" : separatorLabel,
-    };
-    this.queue.push(queuedTrack);
-    this.renderQueueView();
+    // Re-use the queue entry of the same song (Refetch / second Generate) instead of adding a duplicate.
+    const { _busy, _split, ...plain } = item;
+    const previousStatus = existing ? existing.status : null;
+    let queuedTrack = existing;
+    if (queuedTrack) {
+      queuedTrack.status = "processing";
+      queuedTrack.error = null;
+    } else {
+      queuedTrack = {
+        ...plain,
+        status: "processing",
+        separator_selection: separatorSelection,
+        separator_label: item.is_existing_karaoke ? "Existing Karaoke" : separatorLabel,
+      };
+      this.queue.push(queuedTrack);
+    }
+    this.renderQueueView({ keepView: true });
+    this.refreshSplitButtons();
+    const label = `${item.artist} - ${item.title}`;
+    window.appLog && window.appLog.info("generation", `${refetch ? "Refetch" : "Generate"} requested for "${label}" ` +
+      `(quality ${this.constructor.ACCURACY_LABELS[this.settings.accuracyTier]}, ${separatorLabel})`);
 
     try {
       const response = await fetch(`${API_BASE}/process`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          url: item.url,
+          url: item.url || (queuedTrack && queuedTrack.url) || "local://library",
           artist: item.artist,
           title: item.title,
           duration_seconds: item.duration_seconds,
           separator_selection: separatorSelection,
-          is_existing_karaoke: !!item.is_existing_karaoke
+          is_existing_karaoke: !!item.is_existing_karaoke,
+          accuracy_tier: this.settings.accuracyTier,
+          original_url: item.original_url || null,
+          force_romanization: !!this.settings.forceRomanization,
+          force_refresh: refetch
         })
       });
 
-      if (!response.ok) throw new Error("Processing failed");
+      if (!response.ok) {
+        const failure = await response.json().catch(() => ({}));
+        throw new Error(failure.error || "Processing failed");
+      }
 
       const processedData = await response.json();
       queuedTrack.status = "ready";
       queuedTrack.audio_url = `${API_BASE}/audio?path=${encodeURIComponent(processedData.tracks.instrumental)}`;
+      queuedTrack.vocal_url = processedData.tracks.vocal
+        ? `${API_BASE}/audio?path=${encodeURIComponent(processedData.tracks.vocal)}` : null;
       queuedTrack.lyrics = processedData.lyrics;
+      queuedTrack.processing = processedData.processing || null;
       queuedTrack.separator_selection = processedData.separator_selection || separatorSelection;
       queuedTrack.separator_label = processedData.separator_label || separatorLabel;
+      queuedTrack.is_generated = true;
+      item.is_generated = true;
+      window.appLog && window.appLog.info("generation", `${refetch ? "Refetch" : "Generate"} finished for "${label}" ` +
+        `(${processedData.processing && processedData.processing.cached ? "from local copy" : "fresh"}, ` +
+        `lyrics: ${(processedData.lyrics && processedData.lyrics.source) || "none"})`);
 
+      const index = this.queue.indexOf(queuedTrack);
       if (this.currentTrackIndex === -1) {
-        this.playTrackAtIndex(this.queue.length - 1);
+        this.playTrackAtIndex(index);
+      } else if (index === this.currentTrackIndex) {
+        // the song that is playing got fresh lyrics: swap them in without restarting the audio
+        this.clearLyricsOverride();
+        this.parseAndRenderLyrics(queuedTrack.lyrics);
+        this.renderQueueView({ keepView: true });
       } else {
-        this.renderQueueView();
+        this.renderQueueView({ keepView: true });
       }
     } catch (err) {
       console.error("Processing launch failed:", err);
-      queuedTrack.status = "error";
-      queuedTrack.error = err.message || "Processing failed";
-      this.renderQueueView();
+      window.appLog && window.appLog.error("generation", `${refetch ? "Refetch" : "Generate"} failed for "${label}": ${err.message || err}`);
+      if (previousStatus === "ready") {
+        queuedTrack.status = "ready";                   // the old copy is still fine; just report the failure
+        this.showToast(`${refetch ? "Refetch" : "Generate"} failed: ${err.message || "Processing failed"}`, "error");
+      } else {
+        queuedTrack.status = "error";
+        queuedTrack.error = err.message || "Processing failed";
+      }
+      this.renderQueueView({ keepView: true });
+    } finally {
+      item._busy = false;
+      this.refreshSplitButtons();
     }
   }
 
-  renderQueueView() {
+  renderQueueView(opts = {}) {
+    // Background updates (a song finished, playback moved on) must not yank the user out of
+    // the Library / Search tab they are looking at.
+    if (opts.keepView && this.viewMode === "library") {
+      if (this.library) this.library.refreshStates();
+      return;
+    }
     this.viewMode = "queue";
+    this.syncSidebarTabs();
     this.sidebarTitle.textContent = "Queue";
     this.sidebarSubtitle.textContent = "Your upcoming songs";
     this.itemCount.textContent = this.queue.length;
@@ -823,17 +1212,25 @@ class KaraokeApp {
 
     this.stopSyncLoop();
     this.audio.pause();
+    this.vocalAudio.pause();
     this.currentTrackIndex = index;
     const track = this.queue[index];
 
     this.trackTitle.textContent = track.title;
     this.trackArtist.textContent = track.artist;
     this.activeLineIndex = -1;
+    this.loadTrackOffset();
 
     if (track.audio_url) {
       this.audio.src = track.audio_url;
       this.audio.currentTime = 0;
       this.audio.load();
+      if (track.vocal_url) {
+        this.vocalAudio.src = track.vocal_url;
+        this.vocalAudio.load();
+      } else {
+        this.vocalAudio.removeAttribute("src");
+      }
 
       this.progressSeek.value = 0;
       this.progressSeek.max = 0;
@@ -844,12 +1241,17 @@ class KaraokeApp {
 
       this.parseAndRenderLyrics(track.lyrics);
       this.applyPlaybackSettings(false);
+      window.appLog && window.appLog.info("playback", `Loading "${track.artist} - ${track.title}"` +
+        `${track.from_library ? " (local library)" : ""}`);
       this.audio.play().catch((err) => {
         console.warn("Autoplay was blocked; use the Play button to start:", err);
+        window.appLog && window.appLog.warn("playback", `Autoplay blocked for "${track.title}": press Play`);
       });
+    } else {
+      window.appLog && window.appLog.warn("playback", `"${track.title}" has no audio to play`);
     }
 
-    this.renderQueueView();
+    this.renderQueueView({ keepView: true });
   }
 
   togglePlay() {
@@ -1001,10 +1403,11 @@ class KaraokeApp {
         return lines;
       }
 
-      return lines.map((line, index) => ({
-        ...line,
-        text: typeof stored[index] === "string" ? stored[index] : line.text
-      }));
+      return lines.map((line, index) => {
+        const text = typeof stored[index] === "string" ? stored[index] : line.text;
+        // Edited text no longer matches the timed words -> re-estimate them.
+        return text === line.text ? line : { ...line, text, words: [], bg: [], edited: true };
+      });
     } catch (err) {
       return lines;
     }
@@ -1031,11 +1434,84 @@ class KaraokeApp {
     }
   }
 
-  parseAndRenderLyrics(lyricsPayload) {
+  // ---------------------------------------------------------------------
+  // Lyrics rendering
+  // ---------------------------------------------------------------------
+
+  // Rough sung length of a word (syllable groups + a little for length) --
+  // used only when the backend could not supply real word timing.
+  wordWeight(word) {
+    if (/[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]/.test(word)) {
+      return Math.max(1, (word.match(/[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]/g) || []).length);
+    }
+    const letters = word.replace(/[^\p{L}\p{N}]/gu, "");
+    if (!letters) return 0.5;
+    const groups = (letters.match(/[aeiouyäöüàáâãåæèéêëìíîïòóôõøùúûœ]+/gi) || []).length;
+    return Math.max(1, groups) + 0.12 * letters.length;
+  }
+
+  estimateWords(text, start, end, nextStart) {
+    const tokens = String(text || "").split(/\s+/).filter(Boolean);
+    if (!tokens.length) return [];
+    const weights = tokens.map((t) => this.wordWeight(t));
+    const total = weights.reduce((a, b) => a + b, 0);
+    const natural = Math.max(0.8, total * 0.3);
+    let available = null;
+    [end, nextStart].forEach((c) => {
+      if (Number.isFinite(c) && c > start) {
+        available = available === null ? c - start : Math.min(available, c - start);
+      }
+    });
+    let span = available === null ? natural : Math.min(natural, available);
+    span = Math.max(span, 0.2 * tokens.length);
+    let cursor = start;
+    return tokens.map((token, i) => {
+      const dur = (span * weights[i]) / total;
+      const w = { word: token, start: cursor, end: cursor + dur, estimated: true };
+      cursor += dur;
+      return w;
+    });
+  }
+
+  // "(ooh yeah)" inside a lead line -> background vocal words.
+  partitionBackground(words) {
+    const lead = [];
+    const back = [];
+    let depth = 0;
+    words.forEach((w) => {
+      const opens = (w.word.match(/[(\[]/g) || []).length;
+      const closes = (w.word.match(/[)\]]/g) || []).length;
+      const inside = depth > 0 || opens > 0;
+      depth = Math.max(0, depth + opens - closes);
+      const clean = w.word.replace(/[()\[\]]/g, "");
+      if (!clean) return;
+      (inside ? back : lead).push({ ...w, word: clean });
+    });
+    return { lead, back };
+  }
+
+  normalizeWordList(list) {
+    if (!Array.isArray(list)) return [];
+    return list
+      .map((w) => ({
+        word: String(w.word ?? w.text ?? "").trim(),
+        start: Number(w.start),
+        end: Number(w.end),
+        estimated: w.confidence === 0 || w.estimated === true,
+        noSpace: w.sp === false || w.noSpace === true,
+        rom: typeof w.rom === "string" && w.rom.trim() ? w.rom.trim() : null,    // Latin reading (backend)
+        chars: Array.isArray(w.chars) ? w.chars : null                           // optional per-character timing
+      }))
+      .filter((w) => w.word && Number.isFinite(w.start) && Number.isFinite(w.end));
+  }
+
+  parseAndRenderLyrics(lyricsPayload, opts = {}) {
     this.lyricsContainer.innerHTML = "";
     this.lyricsData = [];
     this.rawLyricsLines = [];
     this.activeLineIndex = -1;
+    this._layoutKey = "";
+    this.countdownEl.classList.add("hidden");
 
     if (!lyricsPayload) {
       this.lyricsSource = "";
@@ -1063,94 +1539,138 @@ class KaraokeApp {
         .filter((line) => line && typeof line.text === "string")
         .map((line) => ({
           time: Number.isFinite(Number(line.time)) ? Number(line.time) : 0,
+          end: Number.isFinite(Number(line.end)) ? Number(line.end) : null,
           text: line.text,
-          words: Array.isArray(line.words)
-            ? line.words.map((word) => ({
-                word: word.word ?? word.text ?? "",
-                start: Number(word.start),
-                end: Number(word.end)
-              }))
-            : []
+          agent: line.agent || null,
+          words: this.normalizeWordList(line.words),
+          bg: this.normalizeWordList(Array.isArray(line.bg) ? line.bg : (line.bg && line.bg.words)),
+          edited: !!line.edited
         }))
     );
 
+    const voices = new Map();   // singer tag -> "a" | "b" | "all"
     let alignmentIdx = 0;
 
     this.lyricsData = this.rawLyricsLines.map((line, lIdx) => {
+      const nextLine = this.rawLyricsLines[lIdx + 1];
+      const nextTime = nextLine ? nextLine.time : null;
+
+      let mainWords = line.words;
+      let bgWords = line.bg;
+
+      if (!mainWords.length && !bgWords.length) {
+        // Legacy cache (flat alignment list) before falling back to estimation.
+        const tokens = line.text.split(/\s+/).filter(Boolean);
+        const legacy = alignments.slice(alignmentIdx, alignmentIdx + tokens.length);
+        const legacyOk = !line.edited && tokens.length > 0 && legacy.length === tokens.length &&
+          legacy.every((a, i) => a && a.word && a.word.trim().toLowerCase() === tokens[i].toLowerCase() &&
+            Number.isFinite(Number(a.start)) && Number.isFinite(Number(a.end)));
+        let all;
+        if (legacyOk) {
+          all = legacy.map((a) => ({ word: a.word.trim(), start: Number(a.start), end: Number(a.end) }));
+          alignmentIdx += tokens.length;
+        } else {
+          all = this.estimateWords(line.text, line.time, line.end, nextTime);
+        }
+        const split = this.partitionBackground(all);
+        mainWords = split.lead;
+        bgWords = split.back;
+      }
+
+      let voice = "a";
+      if (line.agent) {
+        if (/^v1\d{3}/.test(line.agent) || /group|all|chorus/i.test(line.agent)) {
+          voice = "all";
+        } else {
+          if (!voices.has(line.agent)) voices.set(line.agent, voices.size === 0 ? "a" : "b");
+          voice = voices.get(line.agent);
+        }
+      }
+
       const lineEl = document.createElement("div");
       lineEl.className = "lyric-line";
       lineEl.dataset.index = lIdx;
-
+      lineEl.dataset.voice = voice;
       lineEl.addEventListener("click", (e) => {
         if (e.target.closest(".word-span")) return;
         this.seekToLine(lIdx);
       });
 
-      const wordsArray = line.text.split(/\s+/).filter(Boolean);
-      const nextLineTime = this.rawLyricsLines[lIdx + 1]
-        ? this.rawLyricsLines[lIdx + 1].time
-        : line.time + 4.0;
-      const lineDuration = Math.max(1.0, nextLineTime - line.time);
-      const wordDuration = lineDuration / Math.max(1, wordsArray.length);
-      const ownWords = line.words;
-      const hasOwnWordTiming = ownWords.length === wordsArray.length &&
-        ownWords.every((word) => Number.isFinite(word.start) && Number.isFinite(word.end));
-
-      const words = wordsArray.map((wordText, wIdx) => {
+      // asRom: build the Latin-reading row (alongside mode) -- same tokens and timing as the original words
+      const makeWords = (list, parent, extraClass, asRom = false) => list.map((w) => {
         const span = document.createElement("span");
-        span.className = "word-span";
-        span.textContent = `${wordText} `;
-
-        let wordTiming;
-        if (hasOwnWordTiming) {
-          wordTiming = ownWords[wIdx];
-        } else {
-          const legacyTiming = alignments[alignmentIdx];
-          if (
-            legacyTiming &&
-            legacyTiming.word &&
-            legacyTiming.word.trim().toLowerCase() === wordText.trim().toLowerCase() &&
-            Number.isFinite(Number(legacyTiming.start)) &&
-            Number.isFinite(Number(legacyTiming.end))
-          ) {
-            wordTiming = {
-              start: Number(legacyTiming.start),
-              end: Number(legacyTiming.end)
-            };
-            alignmentIdx++;
-          } else {
-            const start = line.time + wIdx * wordDuration;
-            const end = start + wordDuration;
-            wordTiming = { start, end };
-          }
-        }
-
+        span.className = "word-span" + (extraClass ? ` ${extraClass}` : "");
+        const shown = asRom ? (this.romOf(w) || w.word) : this.shownWord(w);
+        const letters = this.fillWordSpan(span, w, shown, !w.noSpace);   // letters = null -> whole-word highlight
         span.addEventListener("click", (e) => {
           e.stopPropagation();
-          this.seekToWord(wordTiming);
+          this.seekToWord(w);
         });
-
-        lineEl.appendChild(span);
-
-        return {
-          element: span,
-          start: wordTiming.start,
-          end: wordTiming.end
-        };
+        parent.appendChild(span);
+        return { element: span, start: w.start, end: w.end, _p: -1, _live: false, letters, _lp: -2 };
       });
+
+      let mainEl = null;
+      let bgEl = null;
+      let words = [];
+      let bgList = [];
+      let romList = [];
+      if (mainWords.length) {
+        mainEl = document.createElement("div");
+        mainEl.className = "lyric-main";
+        lineEl.appendChild(mainEl);
+        words = makeWords(mainWords, mainEl);
+        if (this.settings.forceRomanization && this.settings.romanizationMode === "alongside" &&
+            mainWords.some((w) => this.romOf(w))) {
+          const romEl = document.createElement("div");
+          romEl.className = "lyric-rom";
+          lineEl.appendChild(romEl);
+          romList = makeWords(mainWords, romEl, "rom-word", true);
+        }
+      }
+      if (bgWords.length) {
+        bgEl = document.createElement("div");
+        bgEl.className = "lyric-bg";
+        lineEl.appendChild(bgEl);
+        bgList = makeWords(bgWords, bgEl, "bg-word");
+      }
+      if (!mainEl && !bgEl) lineEl.classList.add("lyric-empty");
+      if (!mainEl && bgEl) lineEl.classList.add("bg-only");
+
+      const everyWord = mainWords.concat(bgWords);
+      const firstStart = everyWord.length ? Math.min(...everyWord.map((w) => w.start)) : line.time;
+      const lastEnd = everyWord.length ? Math.max(...everyWord.map((w) => w.end)) : (line.end ?? line.time + 3);
 
       this.lyricsContainer.appendChild(lineEl);
 
       return {
         element: lineEl,
-        startTime: line.time,
-        words
+        mainEl,
+        bgEl,
+        startTime: Math.min(line.time, firstStart),
+        endTime: Math.max(lastEnd, line.end ?? 0) > (nextTime ?? Infinity)
+          ? Math.max(lastEnd, Math.min(line.end ?? lastEnd, nextTime))
+          : Math.max(lastEnd, line.end ?? lastEnd),
+        voice,
+        words,
+        bgWords: bgList,
+        romWords: romList,
+        hasBg: bgList.length > 0
       };
     });
 
     this.renderLyricsEditor();
     this.lyricsSourceEl.textContent = this.lyricsSource || "Unknown source";
     this.applyLyricsSettings();
+
+    if (!opts.skipRomFetch) {
+      const wordCount = this.lyricsData.reduce((n, l) => n + l.words.length + l.bgWords.length, 0);
+      window.appLog && window.appLog.info("playback", `Lyrics ready: ${this.lyricsData.length} line(s), ${wordCount} word(s) ` +
+        `from ${this.lyricsSource || "unknown"}` +
+        `${this.settings.letterSync ? ", letter-by-letter" : ""}${this.settings.forceRomanization ? ", romanised" : ""}`);
+      this.ensureRomanization();         // words without a backend reading (edited / estimated lyrics)
+      this.renderRomStatus();
+    }
   }
 
   renderLyricsEditor() {
@@ -1179,10 +1699,11 @@ class KaraokeApp {
       return;
     }
 
-    const newLines = this.rawLyricsLines.map((line, index) => ({
-      ...line,
-      text: editedLines[index]
-    }));
+    const newLines = this.rawLyricsLines.map((line, index) => (
+      editedLines[index] === line.text
+        ? line
+        : { ...line, text: editedLines[index], words: [], bg: [], edited: true }
+    ));
 
     this.saveLyricsOverride(newLines);
 
@@ -1239,54 +1760,242 @@ class KaraokeApp {
     const currentTime = Number.isFinite(this.audio.currentTime) ? this.audio.currentTime : 0;
     const lyricTime = currentTime - (this.settings.lyricsOffsetMs / 1000);
 
+    this.drawVisuals(currentTime);
+
     if (!this.lyricsData.length) return;
 
     const mode = this.settings.lyricsMode;
+    const style = this.settings.lyricsStyle;
     const showWordProgress = mode === "word";
+    const lines = this.lyricsData;
+    const ov = style === "overload" ? this._ov : null;
 
-    this.lyricsData.forEach((line) => {
-      line.words.forEach((word) => {
-        let progress = 0;
-        if (showWordProgress) {
-          if (lyricTime >= word.end) {
-            progress = 100;
-          } else if (lyricTime > word.start) {
-            progress = ((lyricTime - word.start) / Math.max(0.001, word.end - word.start)) * 100;
-          }
-        }
+    // --- word-level progress (DOM writes only when the value actually changed)
+    const setProgress = (word, isRom) => {
+      let progress = 0;
+      if (showWordProgress) {
+        if (lyricTime >= word.end) progress = 100;
+        else if (lyricTime > word.start) progress = ((lyricTime - word.start) / Math.max(0.001, word.end - word.start)) * 100;
+      }
+      progress = this.clamp(progress, 0, 100);
+      if (word.letters) this.updateLetters(word, lyricTime, progress);     // letter-by-letter (cheap when idle)
+      if (Math.abs(progress - word._p) >= 0.5 || (progress === 0) !== (word._p === 0) || (progress === 100) !== (word._p === 100)) {
+        word._p = progress;
+        word.element.style.setProperty("--progress", `${progress.toFixed(1)}%`);
+      }
+      const live = showWordProgress && progress > 0 && progress < 100;
+      if (live !== word._live) {
+        word._live = live;
+        word.element.classList.toggle("is-live", live);
+        if (ov && !isRom) ov.onWordLive(word, live);
+      }
+      if (ov && !isRom && (progress >= 100) !== !!word._done) {
+        word._done = progress >= 100;
+        word.element.classList.toggle("ov-done", word._done);
+      }
+    };
+    for (const line of lines) {
+      line.words.forEach((w) => setProgress(w, false));
+      line.bgWords.forEach((w) => setProgress(w, false));
+      if (line.romWords.length) line.romWords.forEach((w) => setProgress(w, true));
+    }
 
-        word.element.style.setProperty(
-          "--progress",
-          `${this.clamp(progress, 0, 100)}%`
-        );
+    // --- which line is current: last line that has started
+    let active = -1;
+    let lo = 0;
+    let hi = lines.length - 1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      if (lines[mid].startTime <= lyricTime) { active = mid; lo = mid + 1; } else { hi = mid - 1; }
+    }
+    const finished = active >= 0 && lyricTime > lines[active].endTime + 1.2;
+    const stageMode = style === "stage" || style === "party" || style === "overload";
+    const showBg = this.settings.showBackground;
+
+    const st = this.settings;
+    const layoutKey = `${style}|${mode}|${showBg}|${active}|${finished}|${st.lineContextBefore}|${st.lineContextAfter}|${st.lineAnchor}`;
+    if (layoutKey !== this._layoutKey) {
+      this._layoutKey = layoutKey;
+      this.lyricsContainer.dataset.style = style;
+      this.visualizerEl.dataset.style = style;
+
+      const primary = finished ? active + 1 : Math.max(active, 0);
+      const secondary = primary + 1;
+      // Line placement: how many lines stay visible around the current one (default = classic layout)
+      const win = this.contextWindow(stageMode);
+      const centre = stageMode ? primary : Math.max(active, 0);
+      const wide = win.before > 0 || win.after > 1;
+
+      lines.forEach((line, i) => {
+        const el = line.element;
+        const inWindow = i >= centre - win.before && i <= centre + win.after;
+        el.classList.toggle("active", i === active && !finished);
+        el.classList.toggle("past", i < active || (i === active && finished));
+        el.classList.toggle("is-primary", stageMode && i === primary);
+        el.classList.toggle("is-secondary", stageMode && i === secondary);
+        el.classList.toggle("is-context", stageMode && inWindow && i !== primary && i !== secondary);
+        el.classList.toggle("stage-hidden", stageMode && !inWindow);
+        el.classList.toggle("ctx-far", !stageMode && win.custom && !inWindow);
+        el.classList.toggle("is-waiting", stageMode && i === primary && (finished || active < 0));
+        // the 2-slot alternation (even/odd order) only makes sense for the classic two-line stage
+        el.style.order = stageMode && !wide ? String(i % 2) : "";
+        el.classList.toggle("no-bg", !showBg);
       });
-    });
 
-    let newActiveIndex = -1;
-    for (let i = 0; i < this.lyricsData.length; i++) {
-      if (lyricTime >= this.lyricsData[i].startTime) {
-        newActiveIndex = i;
-      } else {
-        break;
+      if (ov) ov.onLayout(lines, primary, secondary, active, finished);
+
+      if (!stageMode && this.settings.lyricsAutoscroll && mode !== "off" && active >= 0 && lines[active]) {
+        this.scrollLineToAnchor(lines[active].element);
       }
+      this.activeLineIndex = active;
     }
 
-    if (newActiveIndex !== this.activeLineIndex) {
-      if (this.activeLineIndex !== -1 && this.lyricsData[this.activeLineIndex]) {
-        this.lyricsData[this.activeLineIndex].element.classList.remove("active");
+    this.updateCountdown(lyricTime, active, stageMode && mode !== "off");
+  }
+
+  // 3-2-1 dots before the first line and before every long instrumental break.
+  updateCountdown(lyricTime, active, enabled) {
+    const lines = this.lyricsData;
+    const nextIdx = active + 1;
+    let show = false;
+    let remaining = 0;
+    if (enabled && nextIdx < lines.length) {
+      const nextStart = lines[nextIdx].startTime;
+      const prevEnd = active >= 0 ? lines[active].endTime : 0;
+      remaining = nextStart - lyricTime;
+      const gap = nextStart - prevEnd;
+      show = gap >= 5.5 && lyricTime >= prevEnd && remaining > 0.05 && remaining <= 4;
+    }
+    if (!show) {
+      if (!this.countdownEl.classList.contains("hidden")) this.countdownEl.classList.add("hidden");
+      return;
+    }
+    this.countdownEl.classList.remove("hidden");
+    const dots = Math.min(3, Math.ceil(remaining));
+    Array.from(this.countdownEl.children).forEach((dot, i) => dot.classList.toggle("on", i < dots));
+    this.countdownEl.style.setProperty("--beat", (1 - (remaining % 1)).toFixed(2));
+  }
+
+  // ---------------------------------------------------------------------
+  // Music-reactive background (Web Audio analyser on the playing track)
+  // ---------------------------------------------------------------------
+  ensureAudioGraph() {
+    if (this._audioCtx || this._audioGraphFailed) {
+      if (this._audioCtx && this._audioCtx.state === "suspended") this._audioCtx.resume().catch(() => {});
+      return;
+    }
+    let source = null;
+    try {
+      const Ctx = window.AudioContext || window.webkitAudioContext;
+      if (!Ctx) throw new Error("Web Audio not available");
+      const ctx = new Ctx();
+      const analyser = ctx.createAnalyser();
+      analyser.fftSize = 512;
+      analyser.smoothingTimeConstant = 0.78;
+      source = ctx.createMediaElementSource(this.audio);
+      source.connect(analyser);
+      analyser.connect(ctx.destination);
+      this._audioCtx = ctx;
+      this._analyser = analyser;
+      this._freq = new Uint8Array(analyser.frequencyBinCount);
+    } catch (err) {
+      console.warn("Reactive visuals unavailable:", err);
+      this._audioGraphFailed = true;
+      // never leave the element silenced because the graph was half-built
+      try { if (source) source.connect(source.context.destination); } catch (e) { /* ignore */ }
+    }
+  }
+
+  resizeVisualCanvas() {
+    const rect = this.visualizerEl.getBoundingClientRect();
+    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    const w = Math.max(1, Math.round(rect.width * dpr));
+    const h = Math.max(1, Math.round(rect.height * dpr));
+    if (this.canvas.width !== w || this.canvas.height !== h) {
+      this.canvas.width = w;
+      this.canvas.height = h;
+    }
+    return { w, h, dpr };
+  }
+
+  drawVisuals(currentTime) {
+    const style = this.settings.lyricsStyle;
+    const ctx = this.canvasCtx;
+    if (!ctx) return;
+    if (style === "overload" && this._ov) {
+      this._ov.frame(currentTime, !this.audio.paused);
+      return;
+    }
+    const active = this.settings.reactiveBg && style !== "stream" && this._analyser && !this.audio.paused;
+    if (!active) {
+      if (this._canvasDirty) {
+        ctx.clearRect(0, 0, this.canvas.width, this.canvas.height);
+        this._canvasDirty = false;
       }
+      this.visualizerEl.style.setProperty("--energy", "0");
+      return;
+    }
 
-      if (newActiveIndex !== -1 && this.lyricsData[newActiveIndex]) {
-        const activeEl = this.lyricsData[newActiveIndex].element;
-        activeEl.classList.add("active");
+    const { w, h } = this.resizeVisualCanvas();
+    this._analyser.getByteFrequencyData(this._freq);
+    const bins = this._freq.length;
+    const avg = (from, to) => {
+      let sum = 0;
+      for (let i = from; i < to; i++) sum += this._freq[i];
+      return sum / Math.max(1, to - from) / 255;
+    };
+    const bass = avg(1, 7);
+    const mid = avg(7, Math.floor(bins * 0.3));
+    this._energy = Math.max(bass, (this._energy || 0) * 0.9);
+    const energy = this._energy;
+    this.visualizerEl.style.setProperty("--energy", energy.toFixed(3));
 
-        if (this.settings.lyricsAutoscroll && mode !== "off") {
-          activeEl.scrollIntoView({ behavior: "smooth", block: "center" });
+    ctx.clearRect(0, 0, w, h);
+    this._canvasDirty = true;
+    const hue = (currentTime * 18) % 360;
+
+    // pulsing glow
+    const radius = Math.min(w, h) * (0.35 + energy * 0.35);
+    const glow = ctx.createRadialGradient(w / 2, h * 0.55, 0, w / 2, h * 0.55, radius * 1.6);
+    glow.addColorStop(0, `hsla(${hue}, 90%, 60%, ${0.12 + energy * 0.28})`);
+    glow.addColorStop(1, "hsla(0, 0%, 0%, 0)");
+    ctx.fillStyle = glow;
+    ctx.fillRect(0, 0, w, h);
+
+    // mirrored equaliser along the bottom edge
+    const barCount = style === "party" ? 56 : 36;
+    const step = Math.max(1, Math.floor((bins * 0.7) / barCount));
+    const barW = w / barCount;
+    for (let i = 0; i < barCount; i++) {
+      const v = this._freq[i * step] / 255;
+      const barH = Math.pow(v, 1.4) * h * (style === "party" ? 0.28 : 0.16);
+      ctx.fillStyle = `hsla(${(hue + i * 4) % 360}, 90%, 62%, ${style === "party" ? 0.5 : 0.28})`;
+      ctx.fillRect(i * barW + barW * 0.15, h - barH, barW * 0.7, barH);
+    }
+
+    // party: sparks launched on beats
+    if (style === "party") {
+      this._sparks = this._sparks || [];
+      if (bass > 0.62 && bass - (this._lastBass || 0) > 0.06 && this._sparks.length < 90) {
+        for (let i = 0; i < 6; i++) {
+          this._sparks.push({
+            x: Math.random() * w, y: h, vx: (Math.random() - 0.5) * 2.5,
+            vy: -(2 + Math.random() * 5) * (h / 700), life: 1, hue: (hue + Math.random() * 90) % 360,
+            r: (2 + Math.random() * 4) * (h / 700)
+          });
         }
       }
-
-      this.activeLineIndex = newActiveIndex;
+      this._lastBass = bass;
+      this._sparks = this._sparks.filter((s) => s.life > 0);
+      this._sparks.forEach((s) => {
+        s.x += s.vx; s.y += s.vy; s.life -= 0.012;
+        ctx.fillStyle = `hsla(${s.hue}, 95%, 70%, ${Math.max(0, s.life) * 0.8})`;
+        ctx.beginPath();
+        ctx.arc(s.x, s.y, s.r, 0, Math.PI * 2);
+        ctx.fill();
+      });
     }
+    void mid;
   }
 }
 

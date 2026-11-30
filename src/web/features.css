@@ -1,0 +1,126 @@
+/* features.css -- program log, line placement, split button, library tab, romanisation, letter sync.
+   Loaded after style.css / overload.css so these rules refine the existing ones. */
+
+/* ---------------------------------------------------------------- line placement */
+.lyrics-viewport .lyric-line { max-width: var(--line-max-width, 100%); transition-duration: var(--line-ms, 0.4s); }
+.lyrics-viewport .lyric-line { margin-block: calc(1.6rem * var(--line-gap, 1)); }
+.lyrics-viewport[data-style="stage"] .lyric-line,
+.lyrics-viewport[data-style="party"] .lyric-line,
+.lyrics-viewport[data-style="overload"] .lyric-line { margin-block: calc(0.45rem * var(--line-gap, 1)); }
+
+/* vertical anchor: shifts the stage layouts (streaming scrolls to the anchor in JS instead) */
+.lyrics-viewport[data-style="stage"] { padding-bottom: max(0px, calc(11vh - var(--anchor-shift, 0px))); }
+.lyrics-viewport[data-style="party"] {
+  padding-top: max(0px, calc(2 * var(--anchor-shift, 0px)));
+  padding-bottom: calc(6vh + max(0px, calc(-2 * var(--anchor-shift, 0px))));
+}
+.lyrics-viewport[data-style="overload"] {
+  padding-top: max(0px, calc(2 * var(--anchor-shift, 0px)));
+  padding-bottom: calc(8vh + max(0px, calc(-2 * var(--anchor-shift, 0px))));
+}
+
+/* extra context lines around the current one */
+.lyrics-viewport .lyric-line.is-context { opacity: 0.38; transform: scale(0.86); }
+.lyrics-viewport .lyric-line.ctx-far { opacity: 0.07 !important; }
+
+/* ---------------------------------------------------------------- romanisation */
+.lyric-rom { font-size: 0.55em; line-height: 1.25; opacity: 0.9; margin-top: 0.15em; }
+.lyric-rom .word-span { cursor: pointer; }
+
+/* ---------------------------------------------------------------- letter-by-letter */
+.word-span.has-letters { background: none; }
+.word-span .letter {
+  background: linear-gradient(90deg, var(--active-color) var(--progress, 0%), var(--inactive-color) var(--progress, 0%));
+  -webkit-background-clip: text; background-clip: text;
+  -webkit-text-fill-color: transparent;
+}
+.lyrics-viewport[data-mode="line"] .word-span .letter,
+.lyrics-viewport[data-mode="plain"] .word-span .letter { background: none; -webkit-text-fill-color: currentColor; color: var(--active-color); }
+
+/* ---------------------------------------------------------------- settings panel bits */
+.link-btn { background: none; border: none; color: var(--accent-blue-strong); font-size: 12px; cursor: pointer; padding: 0; }
+.link-btn:hover { text-decoration: underline; }
+#lyrics-rom-status.is-warn { color: #ffb74d; }
+.inline-field .settings-number { width: 64px; }
+
+/* ---------------------------------------------------------------- sidebar tabs + library */
+.sidebar-tabs { display: flex; gap: 2px; margin-top: 12px; padding: 2px; background: var(--input-bg);
+  border: 1px solid var(--border-color); border-radius: 7px; flex-shrink: 0; }
+.sidebar-tabs button { flex: 1; background: transparent; border: none; color: var(--text-muted); font-size: 12px;
+  font-weight: 600; padding: 6px 8px; border-radius: 5px; cursor: pointer; }
+.sidebar-tabs button:hover { color: var(--text-main); }
+.sidebar-tabs button.active { background: var(--accent-button); color: var(--text-main); }
+.library-toolbar { display: flex; gap: 8px; margin-top: 10px; flex-shrink: 0; }
+.library-toolbar .log-search { flex: 1; min-width: 0; }
+.lib-row { display: flex; align-items: flex-start; gap: 10px; }
+.lib-row.is-current { background: rgba(79, 156, 255, 0.08); }
+.lib-row.is-removing { opacity: 0.4; pointer-events: none; }
+.lib-main { flex: 1; min-width: 0; }
+.lib-title { font-weight: 700; font-size: 14px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.lib-playing { color: var(--accent-blue-strong); font-size: 10px; margin-left: 6px; }
+.lib-artist { color: var(--text-muted); font-size: 12px; }
+.lib-meta { color: var(--text-muted); font-size: 11px; margin-top: 3px; }
+.lib-badges { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 6px; }
+.lib-badge { font-size: 10px; padding: 2px 6px; border-radius: 999px; background: var(--accent-button); color: #d6d6d6; }
+.lib-badge.warn { background: rgba(255, 183, 77, 0.18); color: #ffb74d; }
+.lib-badge.info { background: rgba(79, 156, 255, 0.18); color: var(--accent-blue-strong); }
+.lib-actions { display: flex; flex-direction: column; align-items: flex-end; gap: 6px; flex-shrink: 0; }
+.lib-delete { width: 28px; height: 28px; }
+.lib-delete.armed { color: #ff6b6b; background: rgba(255, 107, 107, 0.15); }
+
+/* ---------------------------------------------------------------- split button */
+.split-btn { display: inline-flex; flex-shrink: 0; border-radius: 7px; overflow: hidden; border: 1px solid rgba(0, 0, 0, 0.2); }
+.split-main, .split-caret { background: var(--accent-blue); color: #fff; border: none; cursor: pointer; font-size: 13px; font-weight: 700; }
+.split-main { padding: 8px 14px; min-width: 82px; }
+.split-caret { padding: 0 8px; border-left: 1px solid rgba(255, 255, 255, 0.25); display: inline-flex; align-items: center; }
+.split-btn[data-primary="play"] .split-main, .split-btn[data-primary="play"] .split-caret { background: #2e7d32; }
+.split-btn.is-hot .split-main, .split-btn.is-hot .split-caret { background: #2e7d32; }
+.split-main:hover:not(:disabled), .split-caret:hover:not(:disabled) { filter: brightness(1.12); }
+.split-main:disabled, .split-caret:disabled { cursor: not-allowed; opacity: 0.55; }
+.split-btn.is-busy .split-main { background: var(--accent-button); color: var(--text-muted); }
+.split-menu { position: fixed; z-index: 200; display: flex; flex-direction: column; padding: 4px;
+  background: rgba(28, 28, 28, 0.98); border: 1px solid rgba(255, 255, 255, 0.1); border-radius: 10px; box-shadow: var(--panel-shadow); }
+.split-item { display: flex; flex-direction: column; align-items: flex-start; gap: 1px; text-align: left; padding: 8px 10px;
+  background: none; border: none; color: var(--text-main); border-radius: 6px; cursor: pointer; font-size: 13px; }
+.split-item:hover:not(:disabled), .split-item:focus-visible { background: var(--accent-button); outline: none; }
+.split-item:disabled { opacity: 0.5; cursor: not-allowed; }
+.split-item.is-default .split-item-label::after { content: " (default)"; color: var(--text-muted); font-weight: 400; }
+.split-item-label { font-weight: 700; }
+.split-item-hint { font-size: 11px; color: var(--text-muted); }
+
+/* ---------------------------------------------------------------- program log drawer */
+.log-btn { position: relative; }
+.log-badge { position: absolute; top: -4px; right: -4px; min-width: 16px; height: 16px; padding: 0 4px; border-radius: 8px;
+  background: #e53935; color: #fff; font-size: 10px; font-weight: 700; line-height: 16px; text-align: center; }
+.log-drawer { position: fixed; right: 0; top: 0; bottom: 0; z-index: 150; width: min(560px, 100vw); display: flex; flex-direction: column;
+  background: rgba(20, 20, 20, 0.98); border-left: 1px solid var(--border-color); box-shadow: var(--panel-shadow); padding: 12px; gap: 8px; }
+.log-head { display: flex; align-items: center; gap: 10px; }
+.log-head .popover-close { margin-left: auto; }
+.log-count { color: var(--text-muted); font-size: 12px; }
+.log-toolbar { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.log-toolbar .checkbox-row { margin: 0; }
+.log-field { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--text-muted); }
+.log-field .settings-select { min-width: 0; }
+.log-search { flex: 1; min-width: 120px; padding: 7px 9px; font-size: 12px; background: var(--input-bg); color: var(--text-main);
+  border: 1px solid var(--border-color); border-radius: 7px; outline: none; }
+.log-list { flex: 1; overflow-y: auto; font: 12px/1.45 ui-monospace, SFMono-Regular, Consolas, monospace; background: #101010;
+  border: 1px solid var(--border-color); border-radius: 8px; padding: 4px 0; min-height: 0; }
+.log-row { display: grid; grid-template-columns: 82px 48px 76px 1fr; gap: 8px; padding: 2px 10px; align-items: baseline; }
+.log-row:hover { background: rgba(255, 255, 255, 0.04); }
+.log-time { color: #7d7d7d; }
+.log-cat { color: #8fa8c8; overflow: hidden; text-overflow: ellipsis; }
+.log-msg { white-space: pre-wrap; word-break: break-word; color: #e4e4e4; }
+.log-level { font-weight: 700; }
+.lvl-debug .log-level { color: #8e8e8e; } .lvl-debug .log-msg { color: #a8a8a8; }
+.lvl-info .log-level { color: #6aaeff; }
+.lvl-warn .log-level { color: #ffb74d; } .lvl-warn .log-msg { color: #ffe0b2; }
+.lvl-error .log-level { color: #ff6b6b; } .lvl-error .log-msg { color: #ffcdd2; }
+.log-empty { color: var(--text-muted); font-size: 12px; text-align: center; padding: 18px; }
+.log-foot { color: var(--text-muted); font-size: 11px; min-height: 14px; }
+
+/* ---------------------------------------------------------------- toast */
+#toast-host { position: fixed; left: 50%; bottom: 96px; transform: translateX(-50%); z-index: 300; display: flex; flex-direction: column; gap: 6px; align-items: center; pointer-events: none; }
+.toast { background: rgba(32, 32, 32, 0.97); color: #fff; border: 1px solid rgba(255, 255, 255, 0.12); border-radius: 9px; padding: 9px 14px;
+  font-size: 13px; max-width: min(520px, 90vw); box-shadow: var(--panel-shadow); transition: opacity 0.3s; }
+.toast-error { border-color: #e5393580; } .toast-warn { border-color: #ffb74d80; }
+.toast.leaving { opacity: 0; }

@@ -1,0 +1,221 @@
+/* =====================================================================
+   MENTAL OVERLOAD -- styles (engine: overload.js)
+   Vars set by the engine on .visualizer-container:
+   --energy --ov-hue --ov-beat --ov-bpm --sx --sy --rot --zoom --zoomT --ab
+   ===================================================================== */
+
+/* engine layers exist always, but only show (and cost anything) in overload */
+.ov-layer { display: none; pointer-events: none; }
+.visualizer-container[data-style="overload"] .ov-layer { display: block; }
+.ov-only { display: none; }
+.settings-popover[data-style="overload"] .ov-only { display: block; }
+
+.visualizer-container[data-style="overload"] { --ov-hue: 300; --ov-bpm: 120; }
+
+/* ---- stage shake / zoom (lyrics stay readable: only light zoom on text) ---- */
+.visualizer-container[data-style="overload"] :is(#karaoke-canvas, .ov-rays, .ov-aurora) {
+  transform: translate(var(--sx, 0px), var(--sy, 0px)) rotate(var(--rot, 0deg)) scale(var(--zoom, 1)) scaleX(var(--mx, 1));
+}
+.visualizer-container[data-style="overload"] :is(.lyrics-viewport, .ov-fg) {
+  transform: translate(var(--sx, 0px), var(--sy, 0px)) rotate(var(--rot, 0deg)) scale(var(--zoomT, 1));
+}
+
+/* ---- background layers ---- */
+.visualizer-container[data-style="overload"] .background-canvas {
+  background:
+    radial-gradient(circle at 20% 30%, #7a1060 0%, transparent 50%),
+    radial-gradient(circle at 80% 70%, #0a3a90 0%, transparent 50%),
+    radial-gradient(circle at 50% 50%, #3a0070 0%, transparent 70%);
+  animation: ovHue 6s linear infinite;
+  opacity: calc(0.7 + var(--energy, 0) * 0.3);
+}
+@keyframes ovHue {
+  from { filter: blur(50px) hue-rotate(0deg) saturate(2) brightness(1.1); }
+  to   { filter: blur(50px) hue-rotate(360deg) saturate(2) brightness(1.1); }
+}
+.visualizer-container[data-style="overload"] #karaoke-canvas { filter: saturate(1.5) contrast(1.1); }
+
+.ov-aurora {
+  position: absolute; inset: -20%; z-index: 1;
+  background:
+    radial-gradient(ellipse 40% 30% at 20% 30%, hsla(var(--ov-hue), 100%, 55%, 0.45), transparent 70%),
+    radial-gradient(ellipse 35% 40% at 80% 60%, hsla(calc(var(--ov-hue) + 120), 100%, 55%, 0.4), transparent 70%),
+    radial-gradient(ellipse 45% 25% at 50% 90%, hsla(calc(var(--ov-hue) + 240), 100%, 55%, 0.4), transparent 70%);
+  filter: blur(30px);
+  mix-blend-mode: screen;
+  animation: ovDrift 9s ease-in-out infinite alternate;
+}
+@keyframes ovDrift {
+  from { background-position: 0 0, 0 0, 0 0; opacity: 0.6; }
+  to   { background-position: 40px -30px, -50px 40px, 30px 20px; opacity: 1; }
+}
+
+.ov-rays { position: absolute; inset: -30%; z-index: 1; mix-blend-mode: screen;
+  opacity: calc(0.2 + var(--energy, 0) * 0.6);
+  -webkit-mask-image: radial-gradient(circle, transparent 6%, #000 55%);
+  mask-image: radial-gradient(circle, transparent 6%, #000 55%); }
+.ov-rays i {
+  position: absolute; inset: 0;
+  background: repeating-conic-gradient(from 0deg at 50% 50%, hsla(var(--ov-hue), 100%, 60%, 0.3) 0 6deg, transparent 6deg 18deg);
+  animation: ovSpin calc(240s / var(--ov-bpm, 120)) linear infinite;
+}
+@keyframes ovSpin { to { transform: rotate(360deg); } }
+
+.ov-scan { position: absolute; inset: 0; z-index: 3; opacity: 0.12; mix-blend-mode: multiply;
+  background: repeating-linear-gradient(0deg, #000 0 1px, transparent 1px 3px);
+  animation: ovScan 0.6s steps(6) infinite; }
+@keyframes ovScan { to { background-position: 0 6px; } }
+.ov-vignette { position: absolute; inset: 0; z-index: 3;
+  background: radial-gradient(ellipse at center, transparent 45%, rgba(0, 0, 0, 0.65) 100%);
+  opacity: calc(0.6 + var(--ov-beat, 0) * 0.4); }
+.ov-fg { position: absolute; inset: 0; width: 100%; height: 100%; z-index: 4; }
+.ov-flash { position: absolute; inset: 0; z-index: 7; opacity: 0; }
+
+/* ---- big banners ---- */
+.ov-banner {
+  position: absolute; z-index: 6; opacity: 0; white-space: nowrap;
+  font-weight: 900; letter-spacing: 0.02em; transform: translate(-50%, 0);
+  background: linear-gradient(90deg, hsl(var(--bh, 300), 100%, 65%), hsl(calc(var(--bh, 300) + 70), 100%, 65%), hsl(calc(var(--bh, 300) + 140), 100%, 65%));
+  -webkit-background-clip: text; background-clip: text; -webkit-text-fill-color: transparent;
+  filter: drop-shadow(0 0 18px rgba(255, 255, 255, 0.55)) drop-shadow(0 6px 0 rgba(0, 0, 0, 0.35));
+}
+.ov-banner[data-size="l"] { font-size: clamp(3rem, 11vw, 9rem); }
+.ov-banner[data-size="s"] { font-size: clamp(2rem, 6vw, 5rem); }
+.ov-banner.go { animation: ovBanner 1.25s cubic-bezier(0.2, 1.4, 0.4, 1) forwards; }
+@keyframes ovBanner {
+  0%   { opacity: 0; transform: translate(-50%, 0) scale(0.1) rotate(calc(var(--rot, 0deg) * 4)); }
+  15%  { opacity: 1; transform: translate(-50%, 0) scale(1.3) rotate(var(--rot, 0deg)); }
+  30%  { transform: translate(-50%, 0) scale(1) rotate(var(--rot, 0deg)); }
+  80%  { opacity: 1; transform: translate(-50%, -4%) scale(1.03) rotate(var(--rot, 0deg)); }
+  100% { opacity: 0; transform: translate(-50%, -12%) scale(1.7) rotate(var(--rot, 0deg)); filter: blur(10px); }
+}
+
+/* ---- HUD + ticker ---- */
+.ov-hud { position: absolute; z-index: 6; top: 10px; left: 50%; transform: translateX(-50%);
+  font: 700 0.72rem/1 ui-monospace, Menlo, Consolas, monospace; letter-spacing: 0.1em; color: #fff;
+  padding: 5px 12px; border-radius: 99px; background: rgba(0, 0, 0, 0.45);
+  white-space: nowrap; max-width: 80%; overflow: hidden; text-overflow: ellipsis;
+  text-shadow: 0 0 8px hsl(var(--ov-hue), 100%, 60%); }
+.ov-hud:empty { display: none; }
+.ov-ticker { position: absolute; z-index: 6; left: 0; right: 0; bottom: 0; overflow: hidden; white-space: nowrap;
+  padding: 5px 0; background: linear-gradient(90deg, rgba(0, 0, 0, 0.55), rgba(40, 0, 60, 0.55), rgba(0, 0, 0, 0.55));
+  font: 800 0.8rem/1 -apple-system, "Segoe UI", sans-serif; letter-spacing: 0.12em; color: hsl(var(--ov-hue), 100%, 75%); }
+.ov-ticker span { display: inline-block; animation: ovTicker 24s linear infinite; }
+@keyframes ovTicker { to { transform: translateX(-50%); } }
+
+/* ---- lyrics layout (same two-line stage as Stage/Party, but louder) ---- */
+.lyrics-viewport[data-style="overload"] {
+  overflow: hidden; display: flex; flex-direction: column; justify-content: center; align-items: center;
+  padding: 0 5% 8vh; mask-image: none; -webkit-mask-image: none; perspective: 900px;
+  container-type: inline-size;
+}
+.lyrics-viewport[data-style="overload"] .lyric-line {
+  align-items: center; text-align: center; transform-origin: center center;
+  font-size: clamp(2.1rem, 5.6vw, 4.8rem);   /* fallback */
+  font-size: clamp(1.4rem, 7.5cqw, 4.8rem);  /* sized by the lyrics pane */
+  overflow-wrap: anywhere;
+  font-weight: 900; letter-spacing: 0.01em;
+  margin: 0.45rem 0; max-width: 100%; opacity: 0; transform: scale(0.9);
+  transition: opacity 0.3s ease;
+  filter: drop-shadow(0 3px 8px rgba(0, 0, 0, 0.7));
+}
+.lyrics-viewport[data-style="overload"] .lyric-line.stage-hidden { display: none; }
+.lyrics-viewport[data-style="overload"] .lyric-line.is-primary {
+  opacity: 1; transform: scale(calc(1 + var(--ov-beat, 0) * 0.06));
+  filter:
+    drop-shadow(0 0 2px rgba(0, 0, 0, 0.85))   /* thin dark outline: keeps the text readable over bright effects */
+    drop-shadow(calc(var(--ab, 0) * 1px) 0 0 rgba(255, 0, 80, 0.85))
+    drop-shadow(calc(var(--ab, 0) * -1px) 0 0 rgba(0, 220, 255, 0.85))
+    drop-shadow(0 0 calc(10px + var(--energy, 0) * 40px) hsla(var(--ov-hue), 100%, 60%, 0.9));
+}
+.lyrics-viewport[data-style="overload"] .lyric-line.is-secondary { opacity: 0.6; transform: scale(0.78); font-size: clamp(1.3rem, 3vw, 2.4rem); font-size: clamp(1rem, 4cqw, 2.4rem); }
+.lyrics-viewport[data-style="overload"] .lyric-line.is-waiting { opacity: 0.75; }
+.lyrics-viewport[data-style="overload"] .lyric-line[data-voice="b"].is-primary { align-self: flex-end; align-items: flex-end; }
+.lyrics-viewport[data-style="overload"] .lyric-bg { order: -1; margin: 0 0 0.2em; }
+.lyrics-viewport[data-style="overload"] .lyric-line.bg-only .lyric-bg { font-size: 0.8em; }
+.lyrics-viewport[data-style="overload"] .lyric-line.ov-chorus.is-primary { font-size: clamp(2.4rem, 6.6vw, 5.6rem); font-size: clamp(1.5rem, 8.8cqw, 5.6rem); }
+
+.lyrics-viewport[data-style="overload"].ov-glitching { filter: url(#ov-glitch); }
+
+/* words: rainbow that walks along the line and with the music */
+.lyrics-viewport[data-style="overload"] .word-span {
+  --inactive-color: rgba(255, 255, 255, 0.95);
+  --active-color: hsl(calc(var(--ov-hue) + var(--wi, 0) * 38 + var(--ov-cent, 0) * 90), 100%, 62%);
+}
+.lyrics-viewport[data-style="overload"] .lyric-line[data-voice="b"] .word-span:not(.bg-word) { --active-color: hsl(calc(var(--ov-hue) + 160 + var(--wi, 0) * 38), 100%, 62%); }
+.lyrics-viewport[data-style="overload"] .lyric-line[data-voice="all"] .word-span:not(.bg-word) { --active-color: hsl(calc(var(--ov-hue) + 60 + var(--wi, 0) * 60), 100%, 68%); }
+.lyrics-viewport[data-style="overload"] .lyric-line.is-secondary .word-span { --inactive-color: rgba(255, 255, 255, 0.8); }
+.lyrics-viewport[data-style="overload"] .bg-word { --inactive-color: rgba(255, 255, 255, 0.65); --active-color: hsl(calc(var(--ov-hue) + 150), 100%, 72%); }
+.lyrics-viewport[data-style="overload"] .word-span.is-live { transform: none; filter: drop-shadow(0 0 calc(4px + var(--ov-treble, 0) * 18px) hsla(var(--ov-hue), 100%, 70%, 0.9)); }
+
+/* ---- per-line effects (class is rolled randomly per line by the engine) ---- */
+.ovfx-bounce.is-primary .lyric-main { animation: ovBounce calc(60s / var(--ov-bpm, 120)) ease-in-out infinite; }
+.ovfx-wobble.is-primary .lyric-main { animation: ovWobble calc(120s / var(--ov-bpm, 120)) ease-in-out infinite; }
+.ovfx-slam.is-primary .lyric-main { animation: ovSlam 0.55s cubic-bezier(0.2, 1.5, 0.4, 1) both; }
+.ovfx-flip.is-primary .lyric-main { animation: ovFlip 0.7s cubic-bezier(0.2, 1.2, 0.4, 1) both; }
+.ovfx-wave.is-primary .word-span { animation: ovWave calc(120s / var(--ov-bpm, 120)) ease-in-out infinite; animation-delay: calc(var(--wi, 0) * -0.12s); }
+.ovfx-jelly.is-primary .lyric-main { animation: ovJelly calc(60s / var(--ov-bpm, 120)) ease-in-out infinite; }
+.ovfx-shake.is-primary .lyric-main { animation: ovShake 0.18s steps(2) infinite; }
+.ovfx-drift.is-primary .lyric-main { animation: ovDriftT calc(240s / var(--ov-bpm, 120)) ease-in-out infinite alternate; }
+.ovfx-neon.is-primary .lyric-main { animation: ovNeon 1.4s steps(1) infinite; }
+.ovfx-pop.is-primary .word-span { animation: ovPopIn 0.5s cubic-bezier(0.2, 1.6, 0.4, 1) both; animation-delay: calc(var(--wi, 0) * 0.07s); }
+
+@keyframes ovBounce { 0%, 100% { transform: translateY(0) scale(1.04, 0.94); } 50% { transform: translateY(-0.18em) scale(0.97, 1.05); } }
+@keyframes ovWobble { 0%, 100% { transform: rotate(-3deg) skewX(-4deg); } 50% { transform: rotate(3deg) skewX(4deg); } }
+@keyframes ovSlam { 0% { transform: scale(2.6) rotate(-6deg); opacity: 0; filter: blur(14px); } 60% { transform: scale(0.94); opacity: 1; filter: blur(0); } 100% { transform: scale(1); } }
+@keyframes ovFlip { 0% { transform: rotateX(90deg); opacity: 0; } 100% { transform: rotateX(0); opacity: 1; } }
+@keyframes ovWave { 0%, 100% { transform: translateY(0); } 50% { transform: translateY(-0.22em); } }
+@keyframes ovJelly { 0%, 100% { transform: scale(1, 1); } 25% { transform: scale(1.1, 0.88); } 50% { transform: scale(0.92, 1.1); } 75% { transform: scale(1.05, 0.96); } }
+@keyframes ovShake { 0% { transform: translate(2px, -2px); } 100% { transform: translate(-2px, 2px); } }
+@keyframes ovDriftT { from { transform: rotateY(-14deg) rotateX(6deg); } to { transform: rotateY(14deg) rotateX(-6deg); } }
+@keyframes ovNeon { 0%, 100% { opacity: 1; } 8% { opacity: 0.55; } 10% { opacity: 1; } 52% { opacity: 0.7; } 54% { opacity: 1; } }
+@keyframes ovPopIn { 0% { transform: scale(0) rotate(-20deg); } 100% { transform: scale(1) rotate(0); } }
+
+/* ---- per-word effects (rolled when a word starts being sung) ---- */
+.lyrics-viewport[data-style="overload"] .word-span.is-live[data-fx="0"] { animation: ovW0 0.45s cubic-bezier(0.2, 1.6, 0.4, 1) both; }
+.lyrics-viewport[data-style="overload"] .word-span.is-live[data-fx="1"] { animation: ovW1 0.5s ease-out both; }
+.lyrics-viewport[data-style="overload"] .word-span.is-live[data-fx="2"] { animation: ovW2 0.4s cubic-bezier(0.3, 1.8, 0.5, 1) both; }
+.lyrics-viewport[data-style="overload"] .word-span.is-live[data-fx="3"] { animation: ovW3 0.5s ease-out both; }
+.lyrics-viewport[data-style="overload"] .word-span.is-live[data-fx="4"] { animation: ovW4 0.3s steps(3) both; }
+.lyrics-viewport[data-style="overload"] .word-span.is-live[data-fx="5"] { animation: ovW5 0.5s ease-out both; }
+.lyrics-viewport[data-style="overload"] .word-span.is-live[data-fx="6"] { animation: ovW6 0.45s ease-out both; }
+.lyrics-viewport[data-style="overload"] .word-span.is-live[data-fx="7"] { animation: ovW7 0.4s cubic-bezier(0.2, 1.8, 0.4, 1) both; }
+.lyrics-viewport[data-style="overload"] .word-span.ov-held.is-live { animation: ovHeld 0.32s ease-in-out infinite; }
+@keyframes ovW0 { 0% { transform: scale(1); } 40% { transform: scale(calc(1 + 0.45 * var(--pw, 1))) rotate(-6deg); } 100% { transform: scale(1.12); } }
+@keyframes ovW1 { 0% { transform: rotate(0); } 100% { transform: rotate(360deg) scale(1.1); } }
+@keyframes ovW2 { 0% { transform: translateY(calc(-0.7em * var(--pw, 1))) scale(0.6); } 100% { transform: translateY(0) scale(1.1); } }
+@keyframes ovW3 { 0% { transform: rotateX(180deg) scale(1.3); } 100% { transform: rotateX(360deg) scale(1.1); } }
+@keyframes ovW4 { 0% { transform: translate(calc(-4px * var(--pw, 1)), calc(3px * var(--pw, 1))) skewX(-10deg); } 50% { transform: translate(calc(4px * var(--pw, 1)), calc(-3px * var(--pw, 1))) skewX(10deg); } 100% { transform: scale(1.1); } }
+@keyframes ovW5 { 0% { transform: scaleX(calc(1 + 0.6 * var(--pw, 1))) scaleY(0.6); } 60% { transform: scaleX(0.9) scaleY(calc(1 + 0.2 * var(--pw, 1))); } 100% { transform: scale(1.1); } }
+@keyframes ovW6 { 0% { transform: scale(calc(1 + 0.6 * var(--pw, 1))); filter: blur(6px); } 100% { transform: scale(1.1); filter: blur(0); } }
+@keyframes ovW7 { 0% { transform: translateX(-0.6em) rotate(-12deg); } 60% { transform: translateX(0.1em) rotate(4deg); } 100% { transform: scale(1.1); } }
+@keyframes ovHeld { 0%, 100% { transform: rotate(calc(-1.5deg - 2.5deg * var(--ov-rms, 0))) scale(1.1, 1.18); } 50% { transform: rotate(calc(1.5deg + 2.5deg * var(--ov-rms, 0))) scale(1.16, 1.08); } }
+
+/* ---- countdown dots ---- */
+.visualizer-container[data-style="overload"] .countdown span.on { background: hsl(var(--ov-hue), 100%, 70%); box-shadow: 0 0 34px hsl(calc(var(--ov-hue) + 120), 100%, 60%); }
+
+/* ---- chaos events (toggled by the engine for a moment) ---- */
+.ov-ev-mirror { --mx: -1; }
+.ov-ev-roll :is(#karaoke-canvas, .ov-rays, .ov-aurora) { animation: ovRoll 1.3s ease-in-out; }
+@keyframes ovRoll { to { transform: rotate(360deg) scale(1.15); } }
+.ov-ev-tilt .lyrics-viewport { animation: ovTilt 2.4s ease-in-out; }
+@keyframes ovTilt {
+  0%, 100% { transform: perspective(900px) rotateX(0) rotateZ(0); }
+  30%, 70% { transform: perspective(900px) rotateX(16deg) rotateZ(-2deg); }
+}
+.ov-ev-mono :is(#karaoke-canvas, .ov-aurora) { filter: grayscale(1) contrast(1.5) !important; }
+.ov-ev-invert :is(#karaoke-canvas, .ov-fg, .background-canvas) { filter: invert(1) hue-rotate(180deg) !important; }
+.ov-ev-split { --ab: 7; }
+
+/* "Banners, HUD & ticker" switched off */
+.ov-notext :is(.ov-banner, .ov-hud, .ov-ticker) { display: none !important; }
+
+/* automatic lite mode on slow machines: no blur / blend-mode layers */
+.ov-lite .ov-aurora, .ov-lite .ov-scan { display: none !important; }
+.ov-lite .ov-rays { mix-blend-mode: normal; -webkit-mask-image: none; mask-image: none; opacity: 0.25; }
+.ov-lite .background-canvas { animation: none !important; filter: blur(30px) !important; }
+
+@media (prefers-reduced-motion: reduce) {
+  .ov-scan, .ov-aurora, .ov-rays i { animation: none; }
+  .ov-ticker span { animation-duration: 60s; }
+}

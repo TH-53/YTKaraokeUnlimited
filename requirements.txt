@@ -1,10 +1,11 @@
 yt-dlp>=2026.8.19
 requests>=2.31.0
-faster-whisper>=1.0.0
+faster-whisper>=1.1.0
 onnxruntime-gpu>=1.17.0
 numpy>=1.24.0
 librosa>=0.10.1
 soundfile>=0.12.1
+scipy>=1.10.0
 ytmusicapi>=1.11.0
 thefuzz>=0.22.1
 pywebview>=6.2.1
@@ -18,7 +19,14 @@ pywebview>=6.2.1
 torch>=2.1.0
 torchaudio>=2.1.0
 
-# Optional-choice separator backend. The app still defaults to the bundled local model.
-audio-separator>=0.47.0,<0.48.0
+# NOT listed here: audio-separator (extra separation models). It is an optional add-on that is
+# installed with one click under Settings -> Add-ons (backend/setup/components.py).
 
 psutil>=5.9.0
+
+# Lyricsfile (LRCLIB word-synced records) parser
+PyYAML>=6.0
+
+# Non-Latin alignment (optional but recommended: without them Japanese/Korean/Russian/... words are only interpolated)
+uroman>=1.3
+pykakasi>=2.2

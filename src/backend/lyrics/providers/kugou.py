@@ -5,6 +5,7 @@ from typing import Optional
 import requests
 
 from ..models import LyricsResult
+from ..wordsync import decode_krc, parse_krc
 from .base import LyricsProvider, LyricsRequest
 from .lrclib import LRCLibProvider
 
@@ -18,10 +19,10 @@ class KuGouProvider(LyricsProvider):
       2. search (krc host) -> lyric `candidates` (id + accesskey) for that hash
       3. download          -> base64-encoded LRC/KRC content for one candidate
 
-    Only the plain LRC (`fmt=lrc`) payload is requested here. KRC (word-level,
-    Chinese karaoke format) needs an extra proprietary decrypt step; since
-    BetterLyric already covers the word-level case earlier in the chain, LRC
-    line-sync is enough here and keeps this providers dependency-free.
+    KRC (`fmt=krc`) is requested first: it carries per-syllable timing, which
+    makes this a genuine WORD-synced source (decoded in `wordsync.decode_krc`:
+    base64 -> strip "krc1" -> XOR with a fixed 16 byte key -> zlib). Plain LRC
+    (`fmt=lrc`) stays as the fallback when a lyric only exists line-synced.
     """
 
     name = "kugou"
@@ -37,6 +38,17 @@ class KuGouProvider(LyricsProvider):
         candidate = self._find_lyric_candidate(request, song_hash)
         if not candidate:
             return None
+
+        krc_lines = self._fetch_krc(candidate)
+        if krc_lines:
+            return LyricsResult(
+                source=self.name,
+                artist=candidate.get("singer", request.artist),
+                title=candidate.get("song", request.title),
+                lines=krc_lines,
+                is_line_synced=True,
+                is_word_synced=True,
+            )
 
         lrc_text = self._download_lyric(candidate["id"], candidate["accesskey"])
         if not lrc_text:
@@ -95,6 +107,21 @@ class KuGouProvider(LyricsProvider):
             data = res.json()
             candidates = data.get("candidates") or []
             return candidates[0] if candidates else None
+        except Exception:
+            return None
+
+    def _fetch_krc(self, candidate: dict):
+        try:
+            res = requests.get(
+                self.LYRIC_DOWNLOAD_URL,
+                params={"ver": 1, "client": "pc", "id": candidate["id"],
+                        "accesskey": candidate["accesskey"], "fmt": "krc", "charset": "utf8"},
+                timeout=6,
+            )
+            content_b64 = res.json().get("content")
+            if not content_b64:
+                return None
+            return parse_krc(decode_krc(content_b64))
         except Exception:
             return None
 

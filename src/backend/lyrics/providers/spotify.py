@@ -4,7 +4,9 @@ from typing import Optional
 
 import requests
 
+from ...search.normalizer import normalized_similarity
 from ..models import LyricsLine, LyricsResult, LyricsWord
+from ..textclean import artist_variants, title_variants
 from .base import LyricsProvider, LyricsRequest
 
 # This mirrors the widely-used akashrchandran/spotify-lyrics-api and
@@ -85,7 +87,7 @@ class SpotifyProvider(LyricsProvider):
 
         headers = {"Authorization": f"Bearer {bearer}", "App-Platform": "WebPlayer"}
 
-        track_id, meta_artist, meta_title = self._find_track(request, headers)
+        track_id, meta_artist, meta_title, duration_s = self._find_track(request, headers)
         if not track_id:
             return None
 
@@ -139,24 +141,39 @@ class SpotifyProvider(LyricsProvider):
             lines=lines,
             is_line_synced=(sync_type in ("LINE_SYNCED", "SYLLABLE_SYNCED")),
             is_word_synced=any(l.words for l in lines),
+            duration_hint=duration_s,
         )
 
+    MAX_DURATION_DRIFT = 6.0
+
     def _find_track(self, request: LyricsRequest, headers: dict):
+        """Best of the top-5 search hits by title/artist similarity and duration.
+        (Used to take hit #1 blindly -- a common source of wrong-song lyrics.)
+        Returns (track_id, artists, title, duration_seconds) or four Nones."""
+        none = (None, None, None, None)
+        titles, artists = title_variants(request.title), artist_variants(request.artist)
         try:
             res = requests.get(
-                self.SEARCH_URL,
-                headers=headers,
-                params={"q": f"track:{request.title} artist:{request.artist}",
-                        "type": "track", "limit": 1},
-                timeout=6,
+                self.SEARCH_URL, headers=headers, timeout=6,
+                params={"q": f"track:{titles[0]} artist:{artists[0]}", "type": "track", "limit": 5},
             )
             if res.status_code != 200:
-                return None, None, None
+                return none
             items = ((res.json().get("tracks") or {}).get("items") or [])
-            if not items:
-                return None, None, None
-            track = items[0]
-            artists = ", ".join(a["name"] for a in track.get("artists", []))
-            return track["id"], artists, track.get("name")
         except Exception:
-            return None, None, None
+            return none
+        best, best_score = None, 0.0
+        for track in items:
+            names = " ".join(a.get("name", "") for a in track.get("artists", []))
+            score = (0.65 * max(normalized_similarity(t, track.get("name", "")) for t in titles)
+                     + 0.35 * max(normalized_similarity(a, names) for a in artists))
+            dur = (track.get("duration_ms") or 0) / 1000.0
+            if request.duration and dur:
+                drift = abs(dur - request.duration)
+                score = score * 0.5 if drift > self.MAX_DURATION_DRIFT else score + 0.1
+            if score > best_score:
+                best, best_score = track, score
+        if best is None or best_score < 0.6:
+            return none
+        artists_str = ", ".join(a["name"] for a in best.get("artists", []))
+        return best["id"], artists_str, best.get("name"), (best.get("duration_ms") or 0) / 1000.0 or None

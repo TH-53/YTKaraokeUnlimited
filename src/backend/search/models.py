@@ -62,6 +62,8 @@ class KaraokeCandidate:
     confidence: float = 0.0
     duration: Optional[float] = None
     thumbnail: Optional[str] = None
+    # Filled by KaraokeResolver.resolve when the studio duration is known.
+    duration_delta: Optional[float] = None
 
 
 @dataclass

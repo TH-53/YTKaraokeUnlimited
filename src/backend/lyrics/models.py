@@ -10,6 +10,19 @@ class LyricsWord:
     start: float
     end: float
     confidence: float = 1.0
+    # False when the next word follows WITHOUT a space (Chinese/Japanese characters, the
+    # syllables of one Korean word). Display-only: timing never looks at it.
+    space: bool = True
+
+
+def join_words(words) -> str:
+    """Line text from words, honouring `space` (no gap between Han/kana characters)."""
+    out = []
+    for i, w in enumerate(words):
+        out.append(w.text)
+        if i + 1 < len(words) and getattr(w, "space", True):
+            out.append(" ")
+    return "".join(out)
 
 
 @dataclass
@@ -20,6 +33,12 @@ class LyricsLine:
     start: float
     end: Optional[float] = None
     words: List[LyricsWord] = field(default_factory=list)
+    # Backing / background vocals sung on top of (or between) the lead line.
+    # Filled by word-synced sources (TTML x-bg spans) or by postprocess.py,
+    # which splits "(ooh, yeah)" style segments out of the lead line.
+    bg_words: List[LyricsWord] = field(default_factory=list)
+    # Singer tag from duet-aware sources (e.g. "v1", "v2", "v1000" = group).
+    agent: Optional[str] = None
 
 
 @dataclass

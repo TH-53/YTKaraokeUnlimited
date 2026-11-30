@@ -51,9 +51,18 @@ paying the quadratic self-attention cost of one huge sequence, and peak GPU
 memory is bounded by one window's audio instead of the whole track.
 """
 import logging
+import re
+import unicodedata
 from typing import List, Optional, Tuple
 
+import numpy as np
+
 from .lyrics.models import LyricsLine, LyricsWord
+from .lyrics.alignment_check import check_and_repair
+from .lyrics.scripts import needs_romanization, romanize, split_words
+from .lyrics.timing import (SECONDS_PER_WEIGHT, estimate_global_offset, line_activity_spans,
+                            shift_line, word_weight)
+from .vocal_activity import ENV_SR, VocalEnvelope, load_mono_16k, resample_mono
 
 logger = logging.getLogger(__name__)
 
@@ -63,7 +72,7 @@ logger = logging.getLogger(__name__)
 # quadratic-attention cost per call, smaller peak VRAM per call).
 MAX_WINDOW_SECONDS = 22.0
 MIN_WINDOW_SECONDS = 4.0
-WINDOW_PAD_SECONDS = 1.5
+WINDOW_PAD_SECONDS = 2.0
 # Generous per-word budget used to cap a single line's estimated singing
 # span, so a long instrumental break before the NEXT line can't balloon the
 # window that contains THIS line (see _line_anchors).
@@ -85,12 +94,25 @@ class WhisperAligner:
     def __init__(self, model_size: str = "medium", device: str = "cuda"):
         from faster_whisper import WhisperModel
         compute_type = "float16" if device == "cuda" else "int8"
-        self.model = WhisperModel(model_size, device=device, compute_type=compute_type)
+        try:
+            self.model = WhisperModel(model_size, device=device, compute_type=compute_type)
+        except Exception as e:
+            # e.g. "large-v3-turbo" on an older faster-whisper, or no download access
+            logger.warning(f"Whisper model '{model_size}' unavailable ({e}); using 'medium'.")
+            self.model = WhisperModel("medium", device=device, compute_type=compute_type)
 
-    def transcribe_with_timestamps(self, audio_path: str, prompt: str = None) -> List[dict]:
-        multilingual_prompt = (
-            prompt or "Multilingual lyrics switching between Spanish, English, Deutsch, and Spanglish."
+    def transcribe_with_timestamps(self, audio_path: str, prompt: str = None,
+                                   language: str = None, beam_size: int = None) -> List[dict]:
+        """`language` (ISO code of the sung language) is worth passing whenever known:
+        lyrics-transcription research finds that telling Whisper the language beats
+        its auto-detection on singing. The multilingual bias prompt is only used when
+        the language is unknown."""
+        multilingual_prompt = prompt or (
+            None if language else "Multilingual lyrics switching between Spanish, English, Deutsch, and Spanglish."
         )
+        extra = {"language": language} if language else {}
+        if beam_size:
+            extra["beam_size"] = beam_size
         segments, _ = self.model.transcribe(
             audio_path,
             word_timestamps=True,
@@ -98,6 +120,8 @@ class WhisperAligner:
             vad_filter=True,
             vad_parameters=dict(min_silence_duration_ms=500),
             initial_prompt=multilingual_prompt,
+            condition_on_previous_text=False,   # repeated choruses otherwise snowball into loops
+            **extra,
         )
         word_timestamps = []
         for segment in segments:
@@ -121,6 +145,7 @@ class WhisperAligner:
             audio_path, word_timestamps=True, task="transcribe",
             vad_filter=True, vad_parameters=dict(min_silence_duration_ms=500),
             initial_prompt=multilingual_prompt,
+            condition_on_previous_text=False,
         )
         lines = []
         for segment in segments:
@@ -134,62 +159,238 @@ class WhisperAligner:
         return lines
 
 
+FRAME_SECONDS = 320 / 16000          # wav2vec2 stride: 20 ms per emission frame
+PRIOR_ALPHA = 2.5                    # nats of penalty per second a token sits outside its window
+PRIOR_SLACK_SECONDS = 2.0
+MAX_GLOBAL_CELLS = 140_000_000       # frames x states; beyond this fall back to windows
+
+
+def ctc_forced_align(log_probs: np.ndarray, targets: List[int], blank: int = 0,
+                     windows: Optional[Tuple[np.ndarray, np.ndarray]] = None,
+                     frame_seconds: float = FRAME_SECONDS,
+                     alpha: float = PRIOR_ALPHA) -> List[Tuple[int, int, float]]:
+    """Viterbi CTC forced alignment of `targets` (token ids) to `log_probs`
+    (frames x classes, log-softmaxed). Returns, per target token,
+    (first_frame, last_frame_exclusive, mean_probability).
+
+    `windows=(lo, hi)` gives, per target token, the time range (seconds) where
+    it is expected. It is a SOFT prior: a token outside its range pays `alpha`
+    nats per second of distance, so strong acoustic evidence can still win but
+    a repeated chorus or a stray similar syllable cannot drag a word to the
+    wrong place.
+
+    Implemented here instead of calling torchaudio.functional.forced_align /
+    merge_tokens / the bundle's Aligner: torchaudio has been deprecating and
+    removing exactly those pieces (and its audio I/O) in recent releases.
+    """
+    T = log_probs.shape[0]
+    L = len(targets)
+    if L == 0:
+        return []
+    repeats = sum(1 for a, b in zip(targets, targets[1:]) if a == b)
+    if T < L + repeats:
+        raise ValueError(f"audio too short for the text ({T} frames for {L} tokens)")
+
+    S = 2 * L + 1
+    ext = np.full(S, blank, dtype=np.int64)
+    ext[1::2] = targets
+    NEG = -1e30
+    can_skip = np.zeros(S, dtype=bool)
+    can_skip[2:] = (ext[2:] != blank) & (ext[2:] != ext[:-2])
+    idx = np.arange(S)
+
+    if windows is not None:
+        lo_s = np.full(S, -1e9)
+        hi_s = np.full(S, 1e9)
+        lo_s[1::2] = np.asarray(windows[0], dtype=np.float64)
+        hi_s[1::2] = np.asarray(windows[1], dtype=np.float64)
+
+    def emit(t: int) -> np.ndarray:
+        e = log_probs[t][ext].astype(np.float64)
+        if windows is not None:
+            tt = t * frame_seconds
+            e = e - alpha * np.maximum(np.maximum(lo_s - tt, tt - hi_s), 0.0)
+        return e
+
+    dp = np.full(S, NEG)
+    e0 = emit(0)
+    dp[0], dp[1] = e0[0], e0[1]
+    back = np.zeros((T, S), dtype=np.int8)
+    prev1 = np.empty(S)
+    for t in range(1, T):
+        prev1[0] = NEG
+        prev1[1:] = dp[:-1]
+        prev2 = np.full(S, NEG)
+        prev2[2:] = np.where(can_skip[2:], dp[:-2], NEG)
+        cand = np.stack((dp, prev1, prev2))
+        arg = cand.argmax(axis=0)
+        back[t] = arg
+        dp = cand[arg, idx] + emit(t)
+
+    end_state = S - 1
+    if dp[S - 2] > dp[S - 1]:
+        end_state = S - 2
+    if dp[end_state] <= NEG / 2:
+        raise ValueError("no valid CTC alignment exists for this audio")
+
+    path = np.empty(T, dtype=np.int64)
+    state = end_state
+    for t in range(T - 1, 0, -1):
+        path[t] = state
+        state -= int(back[t, state])
+    path[0] = state
+
+    spans: List[Tuple[int, int, float]] = []
+    for k in range(L):
+        frames = np.flatnonzero(path == 2 * k + 1)
+        if frames.size == 0:
+            spans.append((0, 0, 0.0))
+            continue
+        probs = np.exp(log_probs[frames, targets[k]])
+        spans.append((int(frames[0]), int(frames[-1]) + 1, float(probs.mean())))
+    return spans
+
+
+_ASCII_SPECIAL = {"ß": "ss", "æ": "ae", "œ": "oe", "ø": "o", "đ": "d", "ł": "l", "ı": "i",
+                  "þ": "th", "ð": "d"}
+
+# A line whose alignment looks like this is thrown away (and re-timed from the
+# vocal envelope) instead of being shown with confident-looking nonsense.
+MIN_LINE_CONFIDENCE = 0.12
+CRUSHED_SPAN_RATIO = 0.20          # aligned span < 20 % of the line's natural length
+MAX_INTERPOLATED_FRACTION = 0.5
+
+
+class _TooBig(Exception):
+    pass
+
+
+def _fill_missing(aligned: List[Optional[LyricsWord]], flat_words: List[str],
+                  lo: float, hi: float) -> None:
+    """Words the model could not take (digits, non-Latin script, ...) get their
+    time by spreading them between the nearest aligned neighbours."""
+    n = len(aligned)
+    i = 0
+    while i < n:
+        if aligned[i] is not None:
+            i += 1
+            continue
+        j = i
+        while j < n and aligned[j] is None:
+            j += 1
+        left = aligned[i - 1].end if i > 0 else lo
+        right = aligned[j].start if j < n else hi
+        if right <= left:
+            right = left + 0.25 * (j - i)
+        step = (right - left) / (j - i)
+        for k in range(i, j):
+            aligned[k] = LyricsWord(flat_words[k], round(left + step * (k - i), 3),
+                                    round(left + step * (k - i + 1), 3), confidence=0.0)
+        i = j
+
+
 class ForcedAligner:
-    """CTC forced alignment of KNOWN lyrics text against audio, via
-    torchaudio's MMS forced-aligner (torchaudio.pipelines.MMS_FA). This is
-    what makes word-by-word timing actually robust: instead of asking a model
-    "what words are being sung" (which fails constantly on singing, especially
-    with reverb/harmonies/multiple languages), we tell it the words and ask
-    only "when is each one sung" -- a much better-conditioned problem.
+    """CTC forced alignment of KNOWN lyrics text against the vocal stem, with
+    the MMS forced-alignment wav2vec2 model (1000+ languages, runs locally,
+    free). We tell the model the words and ask only "when is each one sung" --
+    a far better-posed question than "what was sung" for music.
 
-    MMS_FA supports 1000+ languages out of the box, which matches the
-    multilingual (EN/ES/DE) use case already baked into WhisperAligner's
-    prompt above.
+    What differs from the previous version (and why word sync was poor):
 
-    Runs one short CTC forward pass per lyric-line window instead of one pass
-    for the whole song -- see the module docstring for why that matters.
+      * The old code unpacked `torchaudio`'s bundle `Aligner` as
+        `(tokens, scores)`, but that object returns a list of per-word spans,
+        so every window raised and silently fell back to unaligned timing.
+        Alignment now runs through `ctc_forced_align` above, which has no such
+        dependency. Only the neural net itself still comes from torchaudio.
+      * Accented letters (é, ñ, ü, ß ...) are transliterated instead of
+        raising inside the tokenizer, and words the model has no characters
+        for (digits, non-Latin script) are interpolated instead of dropped.
+      * Provider timestamps are corrected against the vocal stem before the
+        windows are cut (`estimate_global_offset` / `refine_line_shifts`).
+      * Lines with a degenerate result are discarded and handed on for
+        envelope-guided timing instead of being displayed.
     """
 
     def __init__(self, device: Optional[str] = None):
         import torch
-        import torchaudio
         from torchaudio.pipelines import MMS_FA
 
         self.torch = torch
-        self.torchaudio = torchaudio
-        self.bundle = MMS_FA
         self.device = device or ("cuda" if torch.cuda.is_available() else "cpu")
         self.model = MMS_FA.get_model(with_star=False).to(self.device).eval()
-        self.tokenizer = MMS_FA.get_tokenizer()
-        self.aligner = MMS_FA.get_aligner()
-        self.sample_rate = MMS_FA.sample_rate
+        try:
+            dictionary = MMS_FA.get_dict(star=None)
+        except TypeError:
+            dictionary = MMS_FA.get_dict()
+        self.dictionary = dict(dictionary)
+        self.blank = int(self.dictionary.get("-", 0))
+        self.sample_rate = int(MMS_FA.sample_rate)
+
+    # ---- neural part (the only thing that needs torch) --------------------
+
+    def _emissions(self, samples: np.ndarray) -> np.ndarray:
+        """Log-probabilities, frames x classes, for a mono clip at self.sample_rate."""
+        torch = self.torch
+        samples = np.asarray(samples, dtype=np.float32)
+        std = float(samples.std())
+        if std > 1e-6:                                   # stems are often very quiet
+            samples = (samples - samples.mean()) / std
+        x = torch.from_numpy(np.ascontiguousarray(samples))[None].to(self.device)
+        with torch.inference_mode():
+            emission, _ = self.model(x)
+            log_probs = torch.log_softmax(emission[0].float(), dim=-1)
+        return log_probs.cpu().numpy()
+
+    def _emissions_long(self, samples: np.ndarray) -> np.ndarray:
+        """Emissions for the WHOLE song as one continuous frame sequence.
+
+        The audio is run through the network in ~30 s chunks with 2 s of
+        context on each side; only each chunk's central part is kept, so the
+        frames line up seamlessly at 20 ms and a single alignment can span the
+        song instead of many independent windows."""
+        sr = self.sample_rate
+        stride = 320
+        step = (26 * sr // stride) * stride
+        ctx = (2 * sr // stride) * stride
+        pieces = []
+        pos = 0
+        while pos < samples.size:
+            a = max(0, pos - ctx)
+            b = min(samples.size, pos + step + ctx)
+            lp = self._emissions(samples[a:b])
+            skip = (pos - a) // stride
+            keep = min(step // stride, lp.shape[0] - skip)
+            pieces.append(lp[skip:skip + keep])
+            pos += step
+        return np.concatenate(pieces, axis=0)
+
+    # ---- text -> tokens --------------------------------------------------------
 
     @staticmethod
     def _normalize_word(word: str) -> str:
-        import re
-        # MMS's vocabulary is bare lowercase letters (+ apostrophe for some
-        # languages) -- strip punctuation but keep the visible word intact
-        # for the LyricsWord we hand back.
-        return re.sub(r"[^a-zA-Z'À-ÿ]+", "", word).lower()
+        """MMS_FA's vocabulary is bare a-z plus apostrophe. Transliterate
+        accents/ligatures instead of dropping the letter."""
+        if needs_romanization(word):                 # kana / kanji / Cyrillic / Arabic ... -> Latin letters
+            word = romanize(word) or word
+        w = word.lower()
+        for src, dst in _ASCII_SPECIAL.items():
+            w = w.replace(src, dst)
+        w = unicodedata.normalize("NFKD", w)
+        w = "".join(c for c in w if not unicodedata.combining(c))
+        return re.sub(r"[^a-z']+", "", w)
+
+    def _token_ids(self, word: str) -> Optional[List[int]]:
+        norm = self._normalize_word(word)
+        ids = [self.dictionary[c] for c in norm if c in self.dictionary]
+        return ids or None
 
     # ---- windowing -------------------------------------------------------
 
     @staticmethod
     def _line_anchors(lines: List[LyricsLine], total_duration: float) -> List[Tuple[float, float]]:
-        """Best-effort (start, end) singing span per line, in seconds.
-
-        Prefers the providers' own line timestamps (LRCLIB/SimpMusic/KuGou/
-        Spotify all set `line.start`, usually with `line.end` derived from
-        the next line's start). Each line's span is capped by a generous
-        word-count estimate so a long instrumental break BEFORE the next
-        line can't balloon the window that contains THIS line -- we only
-        want to widen a window for genuinely tight, back-to-back lines.
-
-        Falls back to an even spread across the track when the providers
-        gave us nothing usable (no timestamps, or non-monotonic ones) --
-        still far better than one pass over the whole file, just less
-        precisely targeted.
-        """
+        """Best-effort (start, end) singing span per line, in seconds (see
+        module docstring). Falls back to an even spread when the providers gave
+        nothing usable."""
         starts = [ln.start or 0.0 for ln in lines]
         sane = (
             total_duration > 0
@@ -203,7 +404,7 @@ class ForcedAligner:
 
         anchors: List[Tuple[float, float]] = []
         for i, line in enumerate(lines):
-            words_in_line = max(1, len(line.text.split()))
+            words_in_line = max(1, len(split_words(line.text)))
             estimated_span = min(
                 words_in_line * SECONDS_PER_WORD_ESTIMATE + 1.5,
                 LINE_SPAN_CEILING_SECONDS,
@@ -220,9 +421,9 @@ class ForcedAligner:
     def _build_windows(
         anchors: List[Tuple[float, float]], total_duration: float
     ) -> List[Tuple[List[int], float, float]]:
-        """Group consecutive lines into windows capped at MAX_WINDOW_SECONDS
-        of estimated singing span, then pad each window's audio slice a bit
-        on both sides (clamped to the file) to absorb timing slack."""
+        """Group consecutive lines into windows capped at MAX_WINDOW_SECONDS of
+        estimated singing span, then pad each window's audio slice on both
+        sides (clamped to the file) to absorb timing slack."""
         if not anchors:
             return []
 
@@ -253,105 +454,197 @@ class ForcedAligner:
             padded.append((idxs, s2, e2))
         return padded
 
-    def _align_window(self, waveform, w_start: float, w_end: float,
-                       window_lines: List[LyricsLine]) -> List[LyricsLine]:
-        torch, torchaudio = self.torch, self.torchaudio
+    # ---- one window -----------------------------------------------------------
 
-        start_sample = int(w_start * self.sample_rate)
-        end_sample = min(waveform.shape[1], int(w_end * self.sample_rate))
-        if end_sample <= start_sample:
+    def _align_window(self, samples: np.ndarray, w_start: float, w_end: float,
+                      window_lines: List[LyricsLine]) -> List[LyricsLine]:
+        sr = self.sample_rate
+        a, b = int(w_start * sr), min(samples.size, int(w_end * sr))
+        if b - a < int(0.2 * sr):
             return window_lines
-        chunk = waveform[:, start_sample:end_sample].to(self.device)
+        chunk = samples[a:b]
 
         flat_words: List[str] = []
-        norm_words: List[str] = []
+        token_ids: List[Optional[List[int]]] = []
         line_word_ranges = []
         for line in window_lines:
-            start_idx = len(flat_words)
-            for w in line.text.split():
-                norm = self._normalize_word(w)
-                if not norm:
-                    continue
+            first = len(flat_words)
+            for w in split_words(line.text):
                 flat_words.append(w)
-                norm_words.append(norm)
-            line_word_ranges.append((start_idx, len(flat_words)))
+                token_ids.append(self._token_ids(w))
+            line_word_ranges.append((first, len(flat_words)))
 
-        if not norm_words:
+        alignable = [k for k, ids in enumerate(token_ids) if ids]
+        if not alignable:
             return window_lines
 
-        with torch.inference_mode():
-            emission, _ = self.model(chunk)
+        log_probs = self._emissions(chunk)
+        targets: List[int] = []
+        owner: List[int] = []                       # token -> word index
+        for k in alignable:
+            for tid in token_ids[k]:
+                targets.append(tid)
+                owner.append(k)
+        spans = ctc_forced_align(log_probs, targets, blank=self.blank)
 
-        tokenized = self.tokenizer(norm_words)
-        aligned_tokens, scores = self.aligner(emission[0], tokenized)
-        token_spans = torchaudio.functional.merge_tokens(aligned_tokens, scores)
-        word_spans = self._unflatten(token_spans, [len(t) for t in tokenized])
+        ratio = (chunk.size / sr) / log_probs.shape[0]
+        per_word: dict = {}
+        for (f0, f1, prob), k in zip(spans, owner):
+            per_word.setdefault(k, []).append((f0, f1, prob))
 
-        num_frames = emission.shape[1]
-        ratio = chunk.shape[1] / num_frames / self.sample_rate
+        aligned: List[Optional[LyricsWord]] = [None] * len(flat_words)
+        for k, toks in per_word.items():
+            f0 = min(t[0] for t in toks)
+            f1 = max(t[1] for t in toks)
+            conf = sum(t[2] for t in toks) / len(toks)
+            aligned[k] = LyricsWord(flat_words[k], round(w_start + f0 * ratio, 3),
+                                    round(w_start + f1 * ratio, 3), round(float(conf), 2))
+        _fill_missing(aligned, flat_words, w_start, w_end)
+        return self._regroup_into_lines(window_lines, aligned, line_word_ranges)
 
-        aligned_words: List[Optional[LyricsWord]] = []
-        for spans, original_word in zip(word_spans, flat_words):
-            if not spans:
-                aligned_words.append(None)
+    # ---- whole song -----------------------------------------------------------
+
+    def align(self, vocal_path: str, lyrics_lines: List[LyricsLine], env=None,
+              correct_times: bool = True) -> List[LyricsLine]:
+        samples16 = load_mono_16k(vocal_path)
+        samples = samples16 if self.sample_rate == ENV_SR else resample_mono(samples16, ENV_SR, self.sample_rate)
+        total_duration = samples.size / self.sample_rate
+        if env is None:
+            env = VocalEnvelope.from_samples(samples16)
+
+        lines = list(lyrics_lines)
+        if correct_times and env is not None and env.has_vocals:
+            est = estimate_global_offset(line_activity_spans(lines), env)
+            if est.confident:
+                logger.info(f"[align] provider timing is {est.offset:+.2f}s off the vocal stem "
+                            f"(corr {est.zero_score:.2f} -> {est.score:.2f}); correcting")
+                lines = [shift_line(l, est.offset) for l in lines]
+        spans = line_activity_spans(lines)
+
+        try:
+            result = self._align_global(samples, lines, spans, total_duration)
+        except _TooBig:
+            logger.info("[align] song too long for one global alignment; using windows")
+            result = self._align_windowed(samples, lines, total_duration)
+
+        if env is not None:
+            result, report = check_and_repair(result, env, spans)
+            logger.info(f"[align] check: {report.summary()}")
+            for note in report.notes[:5]:
+                logger.info(f"[align]   {note}")
+        return result
+
+    # ---- global alignment (default) ----------------------------------------------
+
+    def _align_global(self, samples: np.ndarray, lines: List[LyricsLine],
+                      spans: List[Tuple[float, float]], total_duration: float) -> List[LyricsLine]:
+        flat: List[List[str]] = []
+        ids: List[List[Optional[List[int]]]] = []
+        for line in lines:
+            words = split_words(line.text)
+            flat.append(words)
+            ids.append([self._token_ids(w) for w in words])
+
+        targets: List[int] = []
+        lo: List[float] = []
+        hi: List[float] = []
+        owner: List[Tuple[int, int]] = []                       # token -> (line, word)
+        for li, line_ids in enumerate(ids):
+            s0, s1 = spans[li]
+            for wi, tids in enumerate(line_ids):
+                for tid in tids or []:
+                    targets.append(tid)
+                    lo.append(s0 - PRIOR_SLACK_SECONDS)
+                    hi.append(s1 + PRIOR_SLACK_SECONDS)
+                    owner.append((li, wi))
+        if not targets:
+            return lines
+
+        n_frames = int(total_duration / FRAME_SECONDS)
+        if n_frames * (2 * len(targets) + 1) > MAX_GLOBAL_CELLS:
+            raise _TooBig()
+
+        log_probs = self._emissions_long(samples)
+        tok_spans = ctc_forced_align(log_probs, targets, blank=self.blank,
+                                     windows=(np.array(lo), np.array(hi)))
+
+        per_word: dict = {}
+        for (f0, f1, prob), key in zip(tok_spans, owner):
+            per_word.setdefault(key, []).append((f0, f1, prob))
+
+        result: List[LyricsLine] = []
+        for li, line in enumerate(lines):
+            words_text = flat[li]
+            if not words_text:
+                result.append(line)
                 continue
-            start = w_start + spans[0].start * ratio
-            end = w_start + spans[-1].end * ratio
-            confidence = sum(s.score for s in spans) / len(spans)
-            aligned_words.append(LyricsWord(text=original_word, start=round(start, 3),
-                                             end=round(end, 3), confidence=round(float(confidence), 2)))
+            aligned: List[Optional[LyricsWord]] = [None] * len(words_text)
+            for wi in range(len(words_text)):
+                toks = per_word.get((li, wi))
+                if not toks:
+                    continue
+                f0 = min(t[0] for t in toks)
+                f1 = max(t[1] for t in toks)
+                conf = sum(t[2] for t in toks) / len(toks)
+                aligned[wi] = LyricsWord(words_text[wi], round(f0 * FRAME_SECONDS, 3),
+                                         round(f1 * FRAME_SECONDS, 3), round(float(conf), 2))
+            if all(w is None for w in aligned):
+                result.append(line)
+                continue
+            s0, s1 = spans[li]
+            _fill_missing(aligned, words_text, s0, s1)
+            result.extend(self._regroup_into_lines([line], aligned, [(0, len(words_text))]))
+        return result
 
-        return self._regroup_into_lines(window_lines, aligned_words, line_word_ranges)
+    # ---- legacy windowed alignment (only for very long songs) ------------------------
 
-    def align(self, vocal_path: str, lyrics_lines: List[LyricsLine]) -> List[LyricsLine]:
-        torch, torchaudio = self.torch, self.torchaudio
-
-        waveform, sr = torchaudio.load(vocal_path)
-        if waveform.shape[0] > 1:
-            waveform = waveform.mean(dim=0, keepdim=True)
-        if sr != self.sample_rate:
-            waveform = torchaudio.functional.resample(waveform, sr, self.sample_rate)
-        total_duration = waveform.shape[1] / self.sample_rate
-
-        anchors = self._line_anchors(lyrics_lines, total_duration)
+    def _align_windowed(self, samples: np.ndarray, lines: List[LyricsLine],
+                        total_duration: float) -> List[LyricsLine]:
+        anchors = self._line_anchors(lines, total_duration)
         windows = self._build_windows(anchors, total_duration)
-
-        # Default to the providers' own line-level timing; each window that
-        # aligns successfully overwrites its lines with word-level timing.
-        # A single bad window (e.g. a language edge case, corrupted audio in
-        # that slice) degrades gracefully to line-level timing there instead
-        # of sinking the whole song.
-        result_lines: List[LyricsLine] = list(lyrics_lines)
+        result_lines: List[LyricsLine] = list(lines)
         for line_idxs, w_start, w_end in windows:
-            window_lines = [lyrics_lines[i] for i in line_idxs]
+            window_lines = [lines[i] for i in line_idxs]
             try:
-                aligned = self._align_window(waveform, w_start, w_end, window_lines)
+                aligned = self._align_window(samples, w_start, w_end, window_lines)
             except Exception as e:
                 logger.warning(
                     f"Forced alignment failed for lines {line_idxs[0]}-{line_idxs[-1]} "
-                    f"({w_start:.1f}s-{w_end:.1f}s): {e}; keeping provider line timing there."
-                )
+                    f"({w_start:.1f}s-{w_end:.1f}s): {e}; keeping provider line timing there.")
                 continue
             for offset, i in enumerate(line_idxs):
                 result_lines[i] = aligned[offset]
         return result_lines
 
+    # ---- quality gate ---------------------------------------------------------
+
     @staticmethod
-    def _unflatten(token_spans, lengths):
-        it = iter(token_spans)
-        return [[next(it) for _ in range(n)] for n in lengths]
+    def _is_degenerate(words: List[LyricsWord]) -> bool:
+        if not words:
+            return True
+        real = [w for w in words if w.confidence > 0.0]
+        if len(real) < (1.0 - MAX_INTERPOLATED_FRACTION) * len(words):
+            return True
+        if sum(w.confidence for w in real) / max(len(real), 1) < MIN_LINE_CONFIDENCE:
+            return True
+        if len(words) >= 3:
+            span = words[-1].end - words[0].start
+            natural = sum(word_weight(w.text) for w in words) * SECONDS_PER_WEIGHT
+            if span < CRUSHED_SPAN_RATIO * natural:
+                return True
+        return False
 
     @staticmethod
     def _regroup_into_lines(original_lines, aligned_words, line_word_ranges) -> List[LyricsLine]:
         result = []
         for line, (start_idx, end_idx) in zip(original_lines, line_word_ranges):
             words = [w for w in aligned_words[start_idx:end_idx] if w is not None]
-            if words:
+            if words and not ForcedAligner._is_degenerate(words):
                 result.append(LyricsLine(text=line.text, start=words[0].start,
-                                          end=words[-1].end, words=words))
+                                          end=words[-1].end, words=words, agent=line.agent))
             else:
-                # A handful of unaligned words shouldn't drop the whole line --
-                # keep its original (providers-given) line-level timing.
+                # Keep the (corrected) provider line; finalize_lines will lay
+                # its words over the voiced audio instead.
                 result.append(line)
         return result
 
@@ -385,7 +678,7 @@ class WhisperTextAligner:
         flat_words, line_word_ranges = [], []
         for line in lyrics_lines:
             start_idx = len(flat_words)
-            flat_words.extend(line.text.split())
+            flat_words.extend(split_words(line.text))
             line_word_ranges.append((start_idx, len(flat_words)))
 
         norm = lambda s: "".join(ch for ch in s.lower() if ch.isalnum())
@@ -467,33 +760,64 @@ class LyricsAligner:
             return None
 
     def align(self, vocal_path: str, lines: List[LyricsLine],
-              whisper_aligner_factory=None) -> List[LyricsLine]:
+              whisper_aligner_factory=None, env=None) -> List[LyricsLine]:
         """`whisper_aligner_factory` is a zero-arg callable returning a
         WhisperAligner, e.g. `lambda: global_pipeline.aligner`. It's only
         invoked (which loads the model) if forced alignment actually fails --
-        the common case, where BetterLyric/torchaudio handle it, never pays
-        for loading Whisper at all."""
+        the common case never pays for loading Whisper at all.
+
+        `env` is the vocal-activity envelope of `vocal_path` (computed here if
+        the caller did not pass one)."""
         if not lines:
             return lines
+        if env is None:
+            env = VocalEnvelope.try_from_file(vocal_path)
 
-        # Already word-synced by the providers itself (BetterLyric TTML,
-        # Musixmatch rich-sync) -- nothing to align.
-        if all(line.words for line in lines if line.text.strip()):
+        # Already word-synced by the provider itself (BetterLyric TTML,
+        # Musixmatch rich-sync, KRC, YRC) -- nothing to align. The one thing
+        # still worth checking is a whole-song offset (a different edit of the
+        # song), which is only corrected when the evidence is strong.
+        timed_lines = [l for l in lines if l.text.strip() or l.bg_words]
+        if timed_lines and sum(1 for l in timed_lines if l.words or l.bg_words) >= 0.8 * len(timed_lines):
+            if env is not None:
+                est = estimate_global_offset(line_activity_spans(lines), env,
+                                             min_offset=0.5, min_gain=0.10)
+                if est.confident:
+                    logger.info(f"[align] word-synced source is {est.offset:+.2f}s off the vocal stem "
+                                f"(corr {est.zero_score:.2f} -> {est.score:.2f}); shifting it")
+                    return [shift_line(l, est.offset) for l in lines]
             return lines
 
         forced = self._get_forced_aligner()
         if forced is not None:
             try:
-                return forced.align(vocal_path, lines)
+                return forced.align(vocal_path, lines, env=env)
             except Exception as e:
                 logger.warning(f"Forced alignment failed on this file ({e}); "
-                                f"falling back to Whisper-text alignment.")
+                               f"falling back to Whisper-text alignment.")
 
         if whisper_aligner_factory is not None:
             try:
                 return WhisperTextAligner(whisper_aligner_factory()).align(vocal_path, lines)
             except Exception as e:
                 logger.warning(f"Whisper-text alignment failed too ({e}); "
-                                f"returning line-level timing only.")
+                               f"returning line-level timing only.")
 
         return lines
+
+    def refine_transcribed(self, vocal_path: str, lines: List[LyricsLine], env=None) -> List[LyricsLine]:
+        """Tier 3 (no lyrics text anywhere): Whisper's own word timestamps come
+        from cross-attention and are loose on singing. Take Whisper's TEXT,
+        and re-time it with the CTC forced aligner, which is much tighter.
+        Lines the aligner cannot improve keep Whisper's timing."""
+        if not lines:
+            return lines
+        forced = self._get_forced_aligner()
+        if forced is None:
+            return lines
+        try:
+            refined = forced.align(vocal_path, lines, env=env, correct_times=False)
+        except Exception as e:
+            logger.warning(f"Re-aligning the Whisper transcript failed ({e}); keeping Whisper timing.")
+            return lines
+        return [new if new.words else old for old, new in zip(lines, refined)]

@@ -127,6 +127,29 @@ class KaraokeResolver:
         self._cache_put(key, result)
         return result
 
-    def resolve(self, track: ResolvedTrack, threshold: float = 0.68) -> KaraokeCandidate | None:
+    def resolve(self, track: ResolvedTrack, threshold: float = 0.68,
+                max_duration_delta: float | None = None) -> KaraokeCandidate | None:
+        """Best karaoke candidate, or None.
+
+        When the studio duration (`track.duration`) is known, candidates whose
+        own duration differs by more than `max_duration_delta` seconds are
+        dropped (Bug B: extended intros/outros mean the lyric timing of the
+        studio recording would not fit), and small deltas lower the score a
+        little so an exact-length upload wins over a longer one.
+        """
         candidates = self.search(track)
+        if track.duration:
+            kept = []
+            for c in candidates:
+                if not c.duration:
+                    kept.append(c)            # unknown length: let the audio check decide later
+                    continue
+                c.duration_delta = abs(float(c.duration) - float(track.duration))
+                if max_duration_delta is not None and c.duration_delta > max_duration_delta:
+                    continue
+                kept.append(c)
+            # re-rank on a copy so the shared cache entries keep their base score
+            candidates = sorted(
+                kept, key=lambda c: c.confidence - min(0.15, (c.duration_delta or 0.0) * 0.01),
+                reverse=True)
         return candidates[0] if candidates and candidates[0].confidence >= threshold else None

@@ -131,7 +131,9 @@ class ResourceMonitor:
             return "base"
         vram_free_gb = self.snapshot().vram_free_gb
         if vram_free_gb >= 6:
-            return "medium"
+            # large-v3-turbo: large-v3 accuracy at roughly medium's cost. Only used
+            # for the no-lyrics-anywhere tier and the Whisper-text fallback.
+            return "large-v3-turbo"
         if vram_free_gb >= 3:
             return "small"
         return "base"
