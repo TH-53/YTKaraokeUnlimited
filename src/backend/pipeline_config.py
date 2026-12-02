@@ -66,7 +66,10 @@ class ProcessingConfig:
     alignment_passes: int = 1                # >1: run a second engine and keep the better lines
     use_singing_engines: bool = False        # SOFA / HubertFA when installed
     use_heavy_asr: bool = False              # FireRedASR for extreme vocals
-    stretch_fix: bool = False                # onset-supported word starts / held-note ends
+    # Held-note "stretch fix" (alignment/stretch.py). OFF in every tier: measured against human
+    # word timing it moved correct word starts 50-80 ms LATER on average and stretched the word
+    # before them -- the "delayed words / too long stretches" bug. Kept switchable for experiments.
+    stretch_fix: bool = False
     verify_provider_words: bool = False      # check provider word timing against the vocal stem, repair per line
     cross_check_words: bool = False          # also align the text independently and keep what the audio supports
     compare_candidates: int = 1              # >1: let the audio choose between this many word-synced sources
@@ -81,10 +84,10 @@ class ProcessingConfig:
             return cls(tier=tier, audio_language_probe=True, verify_lyrics_with_asr=True,
                        karaoke_max_duration_delta=45.0,
                        verify_against_original=True, alignment_passes=2,
-                       use_singing_engines=True, use_heavy_asr=True, stretch_fix=True,
+                       use_singing_engines=True, use_heavy_asr=True,
                        verify_provider_words=True, cross_check_words=True, compare_candidates=4)
         return cls(tier=AccuracyTier.BALANCED, audio_language_probe=True,
-                   use_singing_engines=True, stretch_fix=True, verify_provider_words=True)
+                   use_singing_engines=True, verify_provider_words=True)
 
     @classmethod
     def from_value(cls, value: Union[None, int, str, "AccuracyTier"]) -> "ProcessingConfig":

@@ -10,6 +10,9 @@ from .setup.components import get_manager
 from .setup.store import settings, spotify_cookie
 
 WHISPER_COMPONENTS = ("whisper-large-v3-turbo", "whisper-large-v3", "whisper-distil-large-v3")
+# Which engine aligns line-synced lyrics. "auto" = MMS-CTC first (most accurate in our word-timing
+# benchmark against human-timed lyrics), installed singing aligners fill the lines it cannot place.
+ALIGNER_CHOICES = ("auto", "sofa", "hubertfa")
 
 
 def _migrate_order() -> None:
@@ -49,6 +52,11 @@ def transcription_model_path() -> Optional[str]:
     return None
 
 
+def preferred_aligner() -> str:
+    choice = settings.get("preferred_aligner", "auto")
+    return choice if choice in ALIGNER_CHOICES else "auto"
+
+
 def payload() -> dict:
     prefs = lyrics_prefs()
     connected = bool(spotify_cookie())
@@ -66,7 +74,9 @@ def payload() -> dict:
         choice = "auto"
     return {"lyrics_providers": providers, "prefer_word_synced": prefs.prefer_word_synced,
             "recommended_order": list(RECOMMENDED_ORDER),
-            "transcription_models": models, "transcription_model": choice}
+            "transcription_models": models, "transcription_model": choice,
+            "aligners": [{"id": a, "installed": a == "auto" or bool(mgr.runtime(a))} for a in ALIGNER_CHOICES],
+            "preferred_aligner": preferred_aligner()}
 
 
 def update(data: dict) -> List[str]:
@@ -87,4 +97,7 @@ def update(data: dict) -> List[str]:
     if "transcription_model" in data and (data["transcription_model"] == "auto" or data["transcription_model"] in WHISPER_COMPONENTS):
         settings.set("transcription_model", data["transcription_model"])
         changed.append("transcription_model")
+    if data.get("preferred_aligner") in ALIGNER_CHOICES:
+        settings.set("preferred_aligner", data["preferred_aligner"])
+        changed.append("preferred_aligner")
     return changed

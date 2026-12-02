@@ -14,6 +14,8 @@
       wordBadge: "wortgenau", lineBadge: "Zeile", resetOrder: "Empfohlene Reihenfolge", needsLogin: "Login nötig", up: "Nach oben", down: "Nach unten",
       quality: "Qualität", qualityHelp: "Fast = schnell, Balanced = Standard, Maximum Accuracy = prüft zusätzlich gegen das Original-Studio-Audio und gegen eine Transkription des Gesangs.",
       fast: "Fast", balanced: "Balanced", maximum: "Maximum Accuracy",
+      aligner: "Wort-Ausrichtung", alignerHelp: "Welche Engine wortgenaue Zeiten für Zeilen-Lyrics berechnet. Automatisch = MMS zuerst (im Test gegen von Menschen getimte Lyrics am genauesten), installierte Singstimmen-Aligner (SOFA, HubertFA) übernehmen Zeilen, die MMS nicht schafft.",
+      alignerAuto: "Automatisch (empfohlen)", alignerSofa: "SOFA zuerst", alignerHubert: "HubertFA zuerst", notInstalled: "nicht installiert",
       transcription: "Transkription", transcriptionHelp: "Whisper-Modell für Transkription und die Prüfung der Lyrics gegen das Audio. Weitere Modelle installierst du unter Zusatzmodule.",
       core: "Grundlagen", coreHint: "Wird beim Start automatisch eingerichtet.",
       packages: "Python-Pakete", ffmpeg: "ffmpeg", sepModel: "Stimmtrennungs-Modell",
@@ -39,6 +41,8 @@
       wordBadge: "word-synced", lineBadge: "line", resetOrder: "Recommended order", needsLogin: "login needed", up: "Move up", down: "Move down",
       quality: "Quality", qualityHelp: "Fast = quick, Balanced = default, Maximum Accuracy = also verifies against the original studio audio and against a transcript of the singing.",
       fast: "Fast", balanced: "Balanced", maximum: "Maximum Accuracy",
+      aligner: "Word alignment", alignerHelp: "Which engine computes word timing for line-synced lyrics. Automatic = MMS first (most accurate in our test against human-timed lyrics); installed singing aligners (SOFA, HubertFA) take over lines MMS cannot place.",
+      alignerAuto: "Automatic (recommended)", alignerSofa: "SOFA first", alignerHubert: "HubertFA first", notInstalled: "not installed",
       transcription: "Transcription", transcriptionHelp: "Whisper model for transcription and for checking lyrics against the audio. Install more models under Add-ons.",
       core: "Basics", coreHint: "Set up automatically at startup.",
       packages: "Python packages", ffmpeg: "ffmpeg", sepModel: "Vocal separation model",
@@ -148,6 +152,16 @@
       <div class="setup-desc" style="margin-top:6px">${t("qualityHelp")}</div></div></div>`;
   }
 
+  function alignerSection() {
+    if (!prefs || !prefs.aligners) return "";
+    const label = { auto: t("alignerAuto"), sofa: t("alignerSofa"), hubertfa: t("alignerHubert") };
+    const opts = prefs.aligners.map((a) =>
+      `<option value="${a.id}" ${a.id === prefs.preferred_aligner ? "selected" : ""} ${a.installed ? "" : "disabled"}>${esc(label[a.id] || a.id)}${a.installed ? "" : ` (${t("notInstalled")})`}</option>`).join("");
+    return `<div class="setup-section"><h3>${t("aligner")}</h3><div class="setup-card">
+      <select id="opt-aligner" class="settings-select" style="width:100%">${opts}</select>
+      <div class="setup-desc" style="margin-top:6px">${t("alignerHelp")}</div></div></div>`;
+  }
+
   function transcriptionSection() {
     if (!prefs) return "";
     const opts = prefs.transcription_models.map((m) =>
@@ -169,7 +183,7 @@
     const spLine = sp.state === "waiting" ? t("spWaiting") : sp.connected ? t("spOn") : t("spOff");
     $("setup-dialog").innerHTML = `
       <div class="setup-head"><h2>${t("title")}</h2><button class="popover-close" data-act="close" aria-label="${t("close")}">×</button></div>
-      ${playbackSection()}${lyricsSection()}${qualitySection()}${transcriptionSection()}
+      ${playbackSection()}${lyricsSection()}${qualitySection()}${alignerSection()}${transcriptionSection()}
 
       <div class="setup-section"><h3>${t("addons")}</h3><div class="setup-note" style="margin-bottom:8px">${t("addonsHint")}</div>
         ${status.components.map(componentCard).join("")}</div>
@@ -254,6 +268,7 @@
       if (el.id === "opt-vocals" && app()) app().setVocalsAudible(el.checked);
       else if (el.id === "opt-prefer-word") { prefs = await api("/settings", { prefer_word_synced: el.checked }); }
       else if (el.id === "opt-model") { prefs = await api("/settings", { transcription_model: el.value }); }
+      else if (el.id === "opt-aligner") { prefs = await api("/settings", { preferred_aligner: el.value }); }
       else if (el.dataset && el.dataset.act === "prov-toggle") {
         const disabled = prefs.lyrics_providers.filter((p) => (p.id === el.dataset.id ? !el.checked : !p.enabled)).map((p) => p.id);
         saveProviders(null, disabled);

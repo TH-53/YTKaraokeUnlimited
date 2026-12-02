@@ -100,6 +100,33 @@ _YT_ID_RE = re.compile(r"(?:v=|youtu\.be/|/shorts/)([A-Za-z0-9_-]{11})")
 # and karaoke availability fills in a moment later per-row.
 EAGER_ENRICH_LIMIT = 0
 
+# "Load more" in the search list: results per page, and how many recent queries / artists keep
+# their already-shown results in memory (so page 2 never repeats page 1).
+SEARCH_PAGE_SIZE = 10
+ARTIST_PAGE_SIZE = 25
+SEARCH_SESSIONS = 24
+
+
+AUDIO_TYPES = {".wav": "audio/wav", ".mp3": "audio/mpeg", ".flac": "audio/flac", ".ogg": "audio/ogg",
+               ".m4a": "audio/mp4", ".opus": "audio/ogg", ".webm": "audio/webm"}
+
+
+def _safe_audio_path(raw: str) -> "Path | None":
+    """/api/audio may only stream audio files of generated songs. It used to serve ANY path on
+    the disk (e.g. ?path=C:/Users/me/Documents/passwords.txt)."""
+    try:
+        path = Path(unquote(raw or "")).resolve()
+        root = GENERATED_DIR.resolve()
+    except (OSError, ValueError):
+        return None
+    if path.suffix.lower() not in AUDIO_TYPES or not path.is_file():
+        return None
+    try:
+        path.relative_to(root)
+    except ValueError:
+        return None
+    return path
+
 
 def extract_video_id(url: str) -> str | None:
     """Best-effort YouTube video id extraction. SimpMusic and the YT-transcript
@@ -132,6 +159,8 @@ class GlobalPipeline:
         self.lyrics_pipeline = LyricsPipeline()
         self.canonical = CanonicalMetadataResolver(self.track_resolver.ytmusic)
         self._alignment_router: AlignmentRouter | None = None
+        self._search_sessions: dict = {}           # "load more": what each recent query already showed
+        self._search_lock = threading.Lock()
         from backend.separator import HybridStemSeparator
         self.separator = HybridStemSeparator()
         # WhisperAligner (tier-3 + tier-2 fallback only) is genuinely heavy
@@ -223,9 +252,30 @@ class GlobalPipeline:
             "karaoke_kind": None,
         }
 
-    def search_tracks(self, query: str, mode: str) -> dict:
+    def _search_session(self, key, reset: bool) -> dict:
+        """Per-query memory of what the user has already been shown (bounded LRU)."""
+        with self._search_lock:
+            state = None if reset else self._search_sessions.pop(key, None)
+            if state is None:
+                state = {"keys": set(), "items": None}
+            self._search_sessions[key] = state                     # most recent last
+            while len(self._search_sessions) > SEARCH_SESSIONS:
+                self._search_sessions.pop(next(iter(self._search_sessions)))
+            return state
+
+    def search_tracks(self, query: str, mode: str, page: int = 0) -> dict:
+        """One page of ranked results. Page 0 starts a fresh search; later pages return only
+        tracks that were not shown yet (more catalog results, then ordinary YouTube)."""
+        from backend.search.normalizer import dedup_key
         request = parse_search_query(query, mode=mode)
-        tracks = self.track_resolver.resolve(request, limit=10)
+        page = max(0, int(page or 0))
+        state = self._search_session(("tracks", mode, " ".join(query.lower().split())), reset=page == 0)
+        shown = set(state["keys"])
+        tracks = self.track_resolver.resolve(request, limit=SEARCH_PAGE_SIZE + 1, exclude=shown)
+        has_more = len(tracks) > SEARCH_PAGE_SIZE
+        tracks = tracks[:SEARCH_PAGE_SIZE]
+        with self._search_lock:
+            state["keys"].update(dedup_key(t.artist, t.title) for t in tracks)
 
         def enrich(index, track):
             local = self.downloader._is_local_generated(track.artist, track.title)
@@ -234,7 +284,7 @@ class GlobalPipeline:
             # first row or two can show "Play" immediately without a visible
             # pop-in; everything else is left to the frontend's follow-up
             # /api/karaoke-check calls once results are on screen.
-            if not local and index < EAGER_ENRICH_LIMIT:
+            if not local and page == 0 and index < EAGER_ENRICH_LIMIT:
                 karaoke = self.karaoke_resolver.resolve(track)
                 if karaoke:
                     result.update({
@@ -248,12 +298,12 @@ class GlobalPipeline:
                     result["karaoke_check_pending"] = False
             return result
 
-        if EAGER_ENRICH_LIMIT > 0:
+        if EAGER_ENRICH_LIMIT > 0 and page == 0:
             with ThreadPoolExecutor(max_workers=resource_monitor.max_io_workers()) as pool:
                 items = list(pool.map(lambda pair: enrich(*pair), enumerate(tracks)))
         else:
             items = [enrich(i, t) for i, t in enumerate(tracks)]
-        return {"type": "tracks", "tracks": items}
+        return {"type": "tracks", "tracks": items, "page": page, "has_more": has_more}
 
     def check_karaoke(self, artist: str, title: str, duration: float | None = None,
                       accuracy_tier=None) -> dict:
@@ -290,20 +340,30 @@ class GlobalPipeline:
             ],
         }
 
-    def artist_songs(self, channel_id: str) -> dict:
+    def artist_songs(self, channel_id: str, page: int = 0) -> dict:
         """Song list for a channel id the user explicitly picked from the
-        Artist Search disambiguation step."""
-        return self._artist_songs_payload(channel_id, "", "")
+        Artist Search disambiguation step (or the next page of it)."""
+        return self._artist_songs_payload(channel_id, "", "", page)
 
-    def _artist_songs_payload(self, channel_id: str, name: str, thumbnail: str) -> dict:
-        tracks = self.artist_resolver.songs_for_artist(channel_id)
+    def _artist_songs_payload(self, channel_id: str, name: str, thumbnail: str, page: int = 0) -> dict:
+        """The artist's catalog can hold hundreds of songs. It is fetched once, kept for a while,
+        and handed out in pages -- rendering (and karaoke-checking) 500 rows at once froze the UI."""
+        page = max(0, int(page or 0))
+        state = self._search_session(("artist", channel_id), reset=page == 0)
+        if state["items"] is None:
+            state["items"] = self.artist_resolver.songs_for_artist(channel_id)
+        tracks = state["items"]
+        chunk = tracks[page * ARTIST_PAGE_SIZE:(page + 1) * ARTIST_PAGE_SIZE]
         return {
             "type": "songs",
             "artist": {"id": channel_id, "name": name, "thumbnail": thumbnail},
             "tracks": [
                 self._track_dict(t, self.downloader._is_local_generated(t.artist, t.title))
-                for t in tracks
+                for t in chunk
             ],
+            "page": page,
+            "total": len(tracks),
+            "has_more": (page + 1) * ARTIST_PAGE_SIZE < len(tracks),
         }
 
     @staticmethod
@@ -499,7 +559,8 @@ class GlobalPipeline:
         def ctx_for(text_sample: str) -> AlignmentContext:
             return AlignmentContext(vocal_path=str(align_vocal_path), config=config, style=style,
                                     language=guess_language(text_sample), env=env,
-                                    whisper_factory=lambda: self.aligner)
+                                    whisper_factory=lambda: self.aligner,
+                                    preferred_engine=user_settings.preferred_aligner())
 
         if lyrics_result and lyrics_result.lines:
             lyrics_source = lyrics_result.source
@@ -895,13 +956,31 @@ class IntegratedRequestHandler(SimpleHTTPRequestHandler):
     def _set_headers(self, status=200, content_type="application/json"):
         self.send_response(status)
         self.send_header("Content-Type", content_type)
-        self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Headers", "*")
-        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        self.send_header("Cache-Control", "no-store")
         self.end_headers()
 
     def do_OPTIONS(self):
-        self._set_headers(200)
+        # No cross-origin access is offered: the UI is served by this same server.
+        self._set_headers(403 if self._foreign_origin() else 204)
+
+    def _foreign_origin(self) -> bool:
+        """True when a web page from another site is calling the local API. The server only
+        listens on 127.0.0.1, but any website open in the user's browser can still send requests
+        to it; without this check (and with the old `Access-Control-Allow-Origin: *`) such a page
+        could start installs, delete songs or read files."""
+        origin = self.headers.get("Origin")
+        if not origin:
+            return False                     # same-origin GETs, the embedded webview, curl
+        host = self.headers.get("Host", "")
+        return origin.rstrip("/") not in (f"http://{host}", f"https://{host}")
+
+    def _reject_foreign(self) -> bool:
+        if not self.path.startswith("/api/"):
+            return False
+        if self._foreign_origin() or self.headers.get("Sec-Fetch-Site") == "cross-site":
+            self._send_json({"error": "Cross-origin requests are not allowed."}, 403)
+            return True
+        return False
 
     # -- small JSON helpers used by the newer endpoints ------------------------
     def _send_json(self, payload, status=200):
@@ -1062,7 +1141,6 @@ class IntegratedRequestHandler(SimpleHTTPRequestHandler):
                 if start > end or start >= file_size:
                     self.send_response(416)
                     self.send_header("Content-Range", f"bytes */{file_size}")
-                    self.send_header("Access-Control-Allow-Origin", "*")
                     self.end_headers()
                     return
 
@@ -1074,12 +1152,9 @@ class IntegratedRequestHandler(SimpleHTTPRequestHandler):
                          file_size / 1e6)
 
         self.send_response(status)
-        self.send_header("Content-Type", "audio/wav")
+        self.send_header("Content-Type", AUDIO_TYPES.get(file_path.suffix.lower(), "application/octet-stream"))
         self.send_header("Accept-Ranges", "bytes")
         self.send_header("Content-Length", str(content_length))
-        self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Headers", "*")
-        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
 
         if status == 206:
             self.send_header("Content-Range", f"bytes {start}-{end}/{file_size}")
@@ -1097,6 +1172,8 @@ class IntegratedRequestHandler(SimpleHTTPRequestHandler):
                 remaining -= len(chunk)
 
     def do_GET(self):
+        if self._reject_foreign():
+            return
         parsed = urlparse(self.path)
         params = parse_qs(parsed.query)
 
@@ -1105,6 +1182,10 @@ class IntegratedRequestHandler(SimpleHTTPRequestHandler):
             mode = params.get("mode", ["top"])[0]
             if mode not in ("top", "title", "artist"):
                 mode = "top"
+            try:
+                page = max(0, min(50, int(params.get("page", ["0"])[0] or 0)))
+            except ValueError:
+                page = 0
             if not query:
                 self._set_headers(400)
                 self.wfile.write(json.dumps({"error": "Missing query parameter 'q'"}).encode())
@@ -1120,7 +1201,7 @@ class IntegratedRequestHandler(SimpleHTTPRequestHandler):
                     # Top / Title Search: a ranked track list, fast -- no
                     # inline karaoke-availability network calls (see
                     # EAGER_ENRICH_LIMIT / /api/karaoke-check).
-                    payload = pipeline.search_tracks(query, mode)
+                    payload = pipeline.search_tracks(query, mode, page)
                 self._set_headers(200)
                 self.wfile.write(json.dumps(payload).encode())
             except Exception as e:
@@ -1164,7 +1245,11 @@ class IntegratedRequestHandler(SimpleHTTPRequestHandler):
             try:
                 pipeline = get_pipeline()
                 self._set_headers(200)
-                self.wfile.write(json.dumps(pipeline.artist_songs(channel_id)).encode())
+                try:
+                    page = max(0, int(params.get("page", ["0"])[0] or 0))
+                except ValueError:
+                    page = 0
+                self.wfile.write(json.dumps(pipeline.artist_songs(channel_id, page)).encode())
             except Exception as e:
                 logging.error(f"Artist songs error: {e}")
                 self._set_headers(500)
@@ -1203,9 +1288,8 @@ class IntegratedRequestHandler(SimpleHTTPRequestHandler):
             pass
 
         elif parsed.path == "/api/audio":
-            file_path_param = params.get("path", [""])[0]
-            file_path = Path(unquote(file_path_param))
-            if file_path.exists() and file_path.is_file():
+            file_path = _safe_audio_path(params.get("path", [""])[0])
+            if file_path is not None:
                 try:
                     self._send_audio_file(file_path)
                 except (BrokenPipeError, ConnectionResetError):
@@ -1220,6 +1304,8 @@ class IntegratedRequestHandler(SimpleHTTPRequestHandler):
             super().do_GET()
 
     def do_POST(self):
+        if self._reject_foreign():
+            return
         if self._handle_extra_post(urlparse(self.path).path):
             return
 

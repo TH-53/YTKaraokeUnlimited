@@ -1,18 +1,22 @@
-# src/backend/alignment/router.py
 """Chooses which alignment engine(s) run for a song.
 
     FAST      mms_ctc only
-    BALANCED  singing styles: sofa -> hubertfa -> mms_ctc (first that is
-              installed, handles the language and succeeds); other styles: mms_ctc
-    MAXIMUM   as BALANCED, extreme vocals start with FireRed, and a SECOND engine
-              runs too; per line the result with fewer audio-implausible words wins.
+    BALANCED  mms_ctc first; lines it cannot place (degenerate result) are filled by the
+              installed singing aligners (sofa, then hubertfa). The user can make a singing
+              aligner the primary engine instead (Settings -> "Word alignment").
+    MAXIMUM   as BALANCED; extreme vocals start with FireRed.
 
-mms_ctc is always the last resort, and any engine that raises is skipped. After
-selection the held-note correction (stretch.py) runs when the tier asks for it.
+Why MMS first: measured against human-timed (Apple-Music TTML) word timing, the global MMS
+alignment + repair landed word starts with a ~50 ms median error and no bias, SOFA (after its
+fixes) with ~80 ms and a heavier tail, and per-line mixing of the two was worse than MMS alone.
+SOFA is still the better tool for the lines MMS gives up on.
+
+mms_ctc is always available, and any engine that raises is skipped. The held-note
+"stretch fix" (stretch.py) only runs when the config asks for it (no tier does by default).
 """
 import logging
-from dataclasses import dataclass, field
-from typing import List, Optional, Sequence
+from dataclasses import dataclass, field, replace
+from typing import List, Optional, Sequence, Tuple
 
 from ..lyrics.models import LyricsLine
 from ..lyrics.timing import estimate_global_offset, line_activity_spans, shift_line
@@ -40,16 +44,6 @@ def _already_word_synced(lines: Sequence[LyricsLine]) -> bool:
     return bool(timed) and sum(1 for l in timed if l.words or l.bg_words) >= 0.8 * len(timed)
 
 
-def line_badness(line: LyricsLine, env) -> float:
-    """Share of words the audio contradicts (start in silence, pile-ups ...);
-    reuses the same checker as the repair stage."""
-    if not line.words:
-        return 1.0
-    from ..lyrics.alignment_check import _flag_words
-    flags = _flag_words(line.words, env, line.words[-1].end + 1.0)
-    return sum(1 for f in flags if f) / len(flags)
-
-
 class AlignmentRouter:
     def __init__(self, engines: Sequence[AlignerEngine], fallback: AlignerEngine):
         self.engines = list(engines)
@@ -57,6 +51,8 @@ class AlignmentRouter:
 
     # ---- planning ------------------------------------------------------------
     def plan(self, ctx: AlignmentContext) -> List[AlignerEngine]:
+        """Engines in the order they are tried: the first that succeeds is the primary, every
+        later one only fills lines that are still without word timing."""
         cfg = ctx.config
         by_name = {e.name: e for e in self.engines}
 
@@ -64,16 +60,19 @@ class AlignmentRouter:
             e = by_name.get(name)
             return e if e is not None and e.is_available() and e.can_handle(ctx) else None
 
-        order: List[AlignerEngine] = []
+        singing_ok = cfg.use_singing_engines and ctx.style != VocalStyle.RAP
+        preferred = getattr(ctx, "preferred_engine", "auto") or "auto"
+        order: List[Optional[AlignerEngine]] = []
         if cfg.use_heavy_asr and ctx.style == VocalStyle.EXTREME:
             order.append(usable("firered"))
-        if cfg.use_singing_engines and ctx.style != VocalStyle.RAP:
-            order.extend(usable(n) for n in SINGING_ENGINES)
-        plan = [e for e in order if e is not None]
-        plan.append(self.fallback)
+        if singing_ok and preferred in SINGING_ENGINES:
+            order.append(usable(preferred))
+        order.append(self.fallback)
+        if singing_ok:
+            order.extend(usable(n) for n in SINGING_ENGINES)          # gap fillers
         seen, unique = set(), []
-        for e in plan:
-            if e.name not in seen:
+        for e in order:
+            if e is not None and e.name not in seen:
                 seen.add(e.name)
                 unique.append(e)
         return unique
@@ -103,15 +102,11 @@ class AlignmentRouter:
                 result.quality = audio_timing_score(result.lines, env)
             return result
 
-        runs = self._run_engines(self._correct_offset(lines, ctx), ctx, result)
-        if not runs:
+        used, best = self._run_engines(self._correct_offset(lines, ctx), ctx, result)
+        if best is None:
             result.notes.append("no engine produced word timing; line timing only")
             return result
-
-        best = runs[0][1]
-        if len(runs) > 1 and has_audio:
-            best = self._merge_best(runs, env, result)
-        result.engines_used = [n for n, _ in runs]
+        result.engines_used = used
 
         if ctx.config.stretch_fix and env is not None:
             best, report = enforce_onset_support(best, env)
@@ -122,11 +117,24 @@ class AlignmentRouter:
             result.quality = audio_timing_score(best, env)
         return result
 
-    def _run_engines(self, prepared: List[LyricsLine], ctx: AlignmentContext, result: RouteResult) -> List[tuple]:
-        runs: List[tuple] = []                           # (engine name, lines)
+    @staticmethod
+    def _missing(lines: Sequence[LyricsLine]) -> frozenset:
+        return frozenset(i for i, l in enumerate(lines) if l.text.strip() and not l.words)
+
+    def _run_engines(self, prepared: List[LyricsLine], ctx: AlignmentContext,
+                     result: RouteResult) -> Tuple[List[str], Optional[List[LyricsLine]]]:
+        """Primary engine = the first in the plan that succeeds; the following ones only align
+        the lines that are still without word timing. Returns (engine labels, lines or None)."""
+        out_lines: Optional[List[LyricsLine]] = None
+        used: List[str] = []
         for engine in self.plan(ctx):
+            missing = None
+            if out_lines is not None:
+                missing = self._missing(out_lines)
+                if not missing:
+                    break
             try:
-                out = engine.align(prepared, ctx)
+                out = engine.align(prepared, ctx if missing is None else replace(ctx, focus_lines=missing))
             except Exception as exc:
                 result.notes.append(f"{engine.name} failed: {exc!r}")
                 logger.warning(f"[align] engine {engine.name} failed ({exc!r}); trying the next one")
@@ -134,28 +142,33 @@ class AlignmentRouter:
             if not any(l.words for l in out):
                 result.notes.append(f"{engine.name} returned no word timing")
                 continue
-            runs.append((engine.name, out))
-            if len(runs) >= max(1, ctx.config.alignment_passes):
-                break
-        return runs
+            if out_lines is None:
+                out_lines = list(out)
+                used.append(engine.name)
+                continue
+            filled = [i for i in sorted(missing) if i < len(out) and out[i].words]
+            for i in filled:
+                out_lines[i] = out[i]
+            if filled:
+                used.append(f"{engine.name}(filled {len(filled)})")
+                result.notes.append(f"{engine.name} filled {len(filled)} line(s) the primary engine could not place")
+                logger.info(f"[align] {engine.name} filled {len(filled)}/{len(missing)} line(s)")
+        return used, out_lines
 
     def _cross_check(self, result: RouteResult, ctx: AlignmentContext) -> None:
         """Align the provider's TEXT from scratch (ignoring its word times) and compare."""
         env = ctx.env
         text_only = [LyricsLine(text=l.text, start=l.start, end=l.end, agent=l.agent) for l in result.lines]
         scratch = RouteResult(lines=text_only)
-        runs = self._run_engines(text_only, ctx, scratch)
+        used, aligned = self._run_engines(text_only, ctx, scratch)
         result.notes.extend(f"cross-check: {n}" for n in scratch.notes)
-        if not runs:
+        if aligned is None:
             result.notes.append("cross-check: no independent alignment available")
             return
-        aligned = runs[0][1]
-        if len(runs) > 1:
-            aligned = self._merge_best(runs, env, scratch)
         merged, report = consensus_merge(result.lines, aligned, env)
         result.lines = merged
         result.agreement = report.agreement
-        result.engines_used.append("cross-check:" + "+".join(n for n, _ in runs))
+        result.engines_used.append("cross-check:" + "+".join(used))
         result.notes.append("cross-check: " + report.summary())
         result.notes.extend(report.notes[:3])
         logger.info(f"[align] cross-check: {report.summary()}")
@@ -170,17 +183,3 @@ class AlignmentRouter:
             logger.info(f"[align] provider timing {est.offset:+.2f}s off the vocal stem; correcting")
             return [shift_line(l, est.offset) for l in lines]
         return lines
-
-    @staticmethod
-    def _merge_best(runs, env, result: RouteResult) -> List[LyricsLine]:
-        names = [n for n, _ in runs]
-        merged, picks = [], {n: 0 for n in names}
-        for i in range(len(runs[0][1])):
-            candidates = [(line_badness(out[i], env), k, out[i]) for k, (_, out) in enumerate(runs)
-                          if i < len(out)]
-            _, k, line = min(candidates, key=lambda c: (c[0], c[1]))   # ties: earlier engine
-            merged.append(line)
-            picks[names[k]] += 1
-        result.notes.append("per-line choice: " + ", ".join(f"{n}={c}" for n, c in picks.items()))
-        logger.info(f"[align] multi-pass merge: {picks}")
-        return merged

@@ -28,7 +28,7 @@ class LyricsPlusProvider(LyricsProvider):
     """
 
     name = "lyricsplus"
-    MIRRORS = ("https://lyricsplus.prjktla.my.id",)
+    MIRRORS = ("https://lyricsplus.binimum.org", "https://lyricsplus.prjktla.my.id")
     PATH = "/v2/lyrics/get"
 
     def _get(self, base: str, params: dict) -> Optional[dict]:

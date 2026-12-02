@@ -197,7 +197,7 @@ def test_launcher_reports_an_app_that_crashes_right_away():
 
 def test_launcher_is_quiet_when_the_app_just_runs():
     L = _launcher()
-    with tempfile.TemporaryDirectory() as tmp:
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:   # fake app still holds its log
         root = Path(tmp)
         (root / "src").mkdir()
         (root / "src" / "main.py").write_text("import time\ntime.sleep(3)\n")

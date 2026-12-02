@@ -34,7 +34,7 @@ class UnisonProvider(LyricsProvider):
     def _lookups(self, request: LyricsRequest) -> List[Dict[str, Any]]:
         lookups: List[Dict[str, Any]] = []
         if request.video_id:
-            lookups.append({"videoId": request.video_id})
+            lookups.append({"v": request.video_id})        # the API's own name for the video id
         title = title_variants(request.title)[0]
         artist = artist_variants(request.artist)[0]
         params: Dict[str, Any] = {"song": title, "artist": artist}

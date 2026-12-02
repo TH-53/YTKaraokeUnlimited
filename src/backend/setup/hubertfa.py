@@ -132,7 +132,8 @@ def find_dictionary(model_dir: Path, src: Path) -> Optional[Path]:
 
 def hubertfa_command(python: str, src: Path, onnx_arg: Path, dictionary: Optional[Path], folder: Path,
                      language: str = LANGUAGE, use_dictionary: bool = True) -> List[str]:
-    cmd = [python, "-X", "utf8", str(Path(src) / "onnx_infer.py"), "--onnx_path", str(onnx_arg),
+    runner = Path(__file__).with_name("ort_runner.py")      # lets a retry force the CPU provider
+    cmd = [python, "-X", "utf8", str(runner), str(Path(src) / "onnx_infer.py"), "--onnx_path", str(onnx_arg),
            "--wav_folder", str(folder), "--language", language]
     if use_dictionary and dictionary:
         cmd += ["--dictionary", str(dictionary)]
@@ -148,10 +149,10 @@ def runtime_command(rt: dict, folder: Path) -> List[str]:
 class HubertFAComponent(Component):
     id = "hubertfa"
     title = tr("HubertFA (Singstimmen-Alignment, Englisch)", "HubertFA (singing alignment, English)")
-    description = tr("Zweite Alignment-Engine für gesungene Texte (neben SOFA). Wird automatisch genutzt, wenn "
-                     "SOFA fehlt oder ein Lied nicht verarbeiten kann (ab Stufe „Balanced“).",
-                     "Second alignment engine for sung lyrics (next to SOFA). Used automatically when SOFA is "
-                     "missing or cannot handle a song (from the Balanced tier up).")
+    description = tr("Zweiter Singstimmen-Aligner (neben SOFA). Übernimmt Zeilen, die weder die Standard-Ausrichtung "
+                     "noch SOFA schaffen (ab Stufe „Balanced“); unter Einstellungen → Wort-Ausrichtung auch als erste Engine wählbar.",
+                     "Second singing aligner (next to SOFA). Takes over lines neither the default aligner nor SOFA "
+                     "can place (from the Balanced tier up); can be made the first engine under Settings → Word alignment.")
     size_label = tr("ca. 0,5 GB", "approx. 0.5 GB")
     license_note = tr("Code: Apache-2.0. Modell: Lizenz laut GitHub-Release prüfen.",
                       "Code: Apache-2.0. Model: check the licence on the GitHub release.")

@@ -24,7 +24,9 @@ class NetEaseProvider(LyricsProvider):
     """
 
     name = "netease"
-    SEARCH_URL = "https://music.163.com/api/search/get/web"
+    # "/api/search/get/web" now answers with an encrypted string instead of JSON; the plain
+    # endpoint and the cloudsearch one still return readable results.
+    SEARCH_URLS = ("https://music.163.com/api/search/get", "https://music.163.com/api/cloudsearch/pc")
     LYRIC_URL = "https://music.163.com/api/song/lyric"
     HEADERS = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -61,19 +63,31 @@ class NetEaseProvider(LyricsProvider):
 
     # ------------------------------------------------------------------ #
 
+    @staticmethod
+    def _normalize_song(song: dict) -> dict:
+        """cloudsearch uses short keys (ar / dt); the old search used artists / duration."""
+        if "artists" not in song and isinstance(song.get("ar"), list):
+            song["artists"] = song["ar"]
+        if "duration" not in song and song.get("dt"):
+            song["duration"] = song["dt"]
+        return song
+
     def _find_song(self, request: LyricsRequest) -> Optional[dict]:
         titles = title_variants(request.title)
         artists = artist_variants(request.artist)
-        try:
-            res = requests.get(
-                self.SEARCH_URL,
-                params={"csrf_token": "", "hlpretag": "", "hlposttag": "",
-                        "s": f"{artists[0]} {titles[0]}", "type": 1,
-                        "offset": 0, "total": "true", "limit": 8},
-                headers=self.HEADERS, timeout=6,
-            )
-            songs: List[dict] = ((res.json().get("result") or {}).get("songs")) or []
-        except Exception:
+        songs: List[dict] = []
+        for url in self.SEARCH_URLS:
+            try:
+                res = requests.get(url, params={"s": f"{artists[0]} {titles[0]}", "type": 1,
+                                                "offset": 0, "total": "true", "limit": 8},
+                                   headers=self.HEADERS, timeout=6)
+                result = res.json().get("result")
+            except Exception:
+                continue
+            if isinstance(result, dict) and result.get("songs"):
+                songs = [self._normalize_song(x) for x in result["songs"] if isinstance(x, dict)]
+                break
+        if not songs:
             return None
         best, best_score = None, 0.0
         for song in songs:

@@ -37,6 +37,10 @@ class KaraokeApp {
     this.currentSearchView = "tracks"; // "tracks" | "candidates" -- which sidebar list is showing
     this.lastArtistCandidates = null;  // kept around so a "songs" view can offer a Back row
     this.viewingArtist = null;         // {id, name, thumbnail} when browsing one artist's songs
+    // "Load more" / infinite scroll for the search list
+    this.searchPaging = { query: "", mode: "top", page: 0, hasMore: false, loading: false, failed: false, token: 0 };
+    this._karaokeQueue = [];           // per-row karaoke checks, a few at a time
+    this._karaokeActive = 0;
 
     this.settings = {
       speed: 1,
@@ -180,6 +184,13 @@ class KaraokeApp {
     });
 
     this.btnToggleSidebar.addEventListener("click", () => this.toggleSidebar());
+
+    // Infinite scroll backstop (the IntersectionObserver in renderLoadMoreRow is the primary trigger):
+    // near the bottom of the search list, fetch the next page.
+    this.itemsList.addEventListener("scroll", () => {
+      const l = this.itemsList;
+      if (l.scrollHeight - l.scrollTop - l.clientHeight < 300) this.loadMoreResults(false);
+    }, { passive: true });
 
     this.btnPlay.addEventListener("click", () => this.togglePlay());
     this.btnNext.addEventListener("click", () => this.playNextTrack());
@@ -410,6 +421,12 @@ class KaraokeApp {
 
   clamp(value, min, max) {
     return Math.min(max, Math.max(min, value));
+  }
+
+  // Titles come from YouTube and may contain "<", "&" or quotes: never put them into innerHTML raw.
+  esc(value) {
+    const map = { "&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;", "'": "&#39;" };
+    return String(value ?? "").replace(/[&<>"']/g, (c) => map[c]);
   }
 
   loadSavedSettings() {
@@ -756,6 +773,8 @@ class KaraokeApp {
       // candidate from that list) should carry it forward.
       this.lastArtistCandidates = null;
       this.viewingArtist = null;
+      const token = ++this.searchPaging.token;
+      Object.assign(this.searchPaging, { query, mode: this.searchMode, page: 0, hasMore: false, loading: false, failed: false });
 
       const response = await fetch(
         `${API_BASE}/search?q=${encodeURIComponent(query)}&mode=${this.searchMode}`
@@ -763,6 +782,7 @@ class KaraokeApp {
       if (!response.ok) throw new Error("Backend search request failed");
 
       const payload = await response.json();
+      if (token !== this.searchPaging.token) return;          // a newer search replaced this one
       this.handleSearchPayload(payload, "Try searching with different artist or track names.");
     } catch (err) {
       console.error("Search error:", err);
@@ -781,6 +801,9 @@ class KaraokeApp {
     this.currentSearchView = "tracks";
     this.searchResults = (payload && payload.tracks) || [];
     this.viewingArtist = (payload && payload.artist) || null;
+    this.searchPaging.page = (payload && payload.page) || 0;
+    this.searchPaging.hasMore = !!(payload && payload.has_more);
+    this.searchPaging.failed = false;
     this.itemCount.textContent = this.searchResults.length;
 
     if (this.searchResults.length === 0) {
@@ -828,8 +851,8 @@ class KaraokeApp {
 
       const details = document.createElement("div");
       details.innerHTML = `
-        <div style="color: #ffffff; font-weight: 600; font-size: 14px;">${candidate.name}</div>
-        <div style="color: #aaaaaa; font-size: 12px; margin-top: 2px;">${candidate.subscribers || "YouTube Music artist"}</div>
+        <div style="color: #ffffff; font-weight: 600; font-size: 14px;">${this.esc(candidate.name)}</div>
+        <div style="color: #aaaaaa; font-size: 12px; margin-top: 2px;">${this.esc(candidate.subscribers || "YouTube Music artist")}</div>
       `;
       card.appendChild(details);
 
@@ -845,12 +868,15 @@ class KaraokeApp {
       this.emptyState.classList.remove("hidden");
       this.itemsList.classList.add("hidden");
 
+      const token = ++this.searchPaging.token;
+      Object.assign(this.searchPaging, { page: 0, hasMore: false, loading: false, failed: false });
       const response = await fetch(
         `${API_BASE}/artist-songs?channel_id=${encodeURIComponent(candidate.id)}`
       );
       if (!response.ok) throw new Error("Artist songs request failed");
 
       const payload = await response.json();
+      if (token !== this.searchPaging.token) return;
       // Backfill the name/thumbnail the user actually clicked, in case the
       // backend didn't have them handy for a directly-picked channel id.
       if (payload && payload.artist && !payload.artist.name) {
@@ -889,49 +915,139 @@ class KaraokeApp {
       this.itemsList.appendChild(backRow);
     }
 
-    results.forEach((item) => {
-      const card = document.createElement("li");
-      card.style.display = "flex";
-      card.style.alignItems = "center";
-      card.style.justifyContent = "space-between";
-      card.style.padding = "10px 14px";
-      card.style.marginBottom = "8px";
-      card.style.backgroundColor = "#1e1e1e";
-      card.style.borderRadius = "8px";
+    results.forEach((item) => this.itemsList.appendChild(this.buildResultCard(item)));
+    this.renderLoadMoreRow();
+  }
 
-      const leftBlock = document.createElement("div");
-      leftBlock.style.display = "flex";
-      leftBlock.style.alignItems = "center";
-      leftBlock.style.gap = "12px";
+  buildResultCard(item) {
+    const card = document.createElement("li");
+    card.className = "result-card";
+    card.style.display = "flex";
+    card.style.alignItems = "center";
+    card.style.justifyContent = "space-between";
+    card.style.padding = "10px 14px";
+    card.style.marginBottom = "8px";
+    card.style.backgroundColor = "#1e1e1e";
+    card.style.borderRadius = "8px";
 
-      if (item.thumbnail) {
-        const img = document.createElement("img");
-        img.src = item.thumbnail;
-        img.style.width = "48px";
-        img.style.height = "48px";
-        img.style.borderRadius = "4px";
-        img.style.objectFit = "cover";
-        leftBlock.appendChild(img);
+    const leftBlock = document.createElement("div");
+    leftBlock.style.display = "flex";
+    leftBlock.style.alignItems = "center";
+    leftBlock.style.gap = "12px";
+    leftBlock.style.minWidth = "0";
+
+    if (item.thumbnail) {
+      const img = document.createElement("img");
+      img.src = item.thumbnail;
+      img.loading = "lazy";
+      img.alt = "";
+      img.addEventListener("error", () => { img.style.visibility = "hidden"; }, { once: true });
+      img.style.width = "48px";
+      img.style.height = "48px";
+      img.style.borderRadius = "4px";
+      img.style.objectFit = "cover";
+      img.style.flexShrink = "0";
+      leftBlock.appendChild(img);
+    }
+
+    const details = document.createElement("div");
+    details.className = "search-result-details";
+    details.style.minWidth = "0";
+    const ready = item.is_generated
+      ? ' <span class="result-badge-local" title="Already generated on this computer">Ready</span>' : "";
+    details.innerHTML = `
+      <div class="result-title" style="color: #ffffff; font-weight: 600; font-size: 14px;" title="${this.esc(item.title)}">${this.esc(item.title)}${ready}</div>
+      <div style="color: #aaaaaa; font-size: 12px; margin-top: 2px;">${this.esc(item.artist)}</div>
+      <div style="color: #777777; font-size: 11px; margin-top: 2px;">${this.esc(item.duration || "YouTube")}</div>
+    `;
+    leftBlock.appendChild(details);
+
+    // Split button: Generate / Play / Refetch (see splitbutton.js, songSplitButton())
+    const btn = this.songSplitButton(item).el;
+
+    card.appendChild(leftBlock);
+    card.appendChild(btn);
+    this.maybeCheckKaraoke(item, card);
+    return card;
+  }
+
+  // ---- "load more" at the bottom of the search list (infinite scroll + a button fallback) ----
+  renderLoadMoreRow() {
+    if (this._loadMoreRow && this._loadMoreRow.isConnected) this._loadMoreRow.remove();
+    this._loadMoreRow = null;
+    const pg = this.searchPaging;
+    if (!pg.hasMore && !pg.failed) {
+      if (this.searchResults.length >= 10) {
+        const end = document.createElement("li");
+        end.className = "load-more-row is-end";
+        end.textContent = "No more results";
+        this.itemsList.appendChild(end);
+        this._loadMoreRow = end;
       }
+      return;
+    }
+    const row = document.createElement("li");
+    row.className = "load-more-row";
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "secondary-btn load-more-btn";
+    btn.textContent = pg.loading ? "Loading more..." : (pg.failed ? "Couldn't load more - try again" : "Load more results");
+    btn.disabled = pg.loading;
+    btn.addEventListener("click", () => this.loadMoreResults(true));
+    row.appendChild(btn);
+    this.itemsList.appendChild(row);
+    this._loadMoreRow = row;
+    this.observeLoadMore(row);
+  }
 
-      const details = document.createElement("div");
-      details.className = "search-result-details";
-      details.innerHTML = `
-        <div style="color: #ffffff; font-weight: 600; font-size: 14px;">${item.title}</div>
-        <div style="color: #aaaaaa; font-size: 12px; margin-top: 2px;">${item.artist}</div>
-        <div style="color: #777777; font-size: 11px; margin-top: 2px;">${item.duration || "YouTube"}</div>
-      `;
-      leftBlock.appendChild(details);
+  observeLoadMore(row) {
+    if (!("IntersectionObserver" in window)) return;
+    if (!this._loadMoreObserver) {
+      this._loadMoreObserver = new IntersectionObserver((entries) => {
+        if (entries.some((e) => e.isIntersecting)) this.loadMoreResults(false);
+      }, { root: this.itemsList, rootMargin: "0px 0px 240px 0px" });
+    }
+    this._loadMoreObserver.disconnect();
+    this._loadMoreObserver.observe(row);
+  }
 
-      // Split button: Generate / Play / Refetch (see splitbutton.js, songSplitButton())
-      const btn = this.songSplitButton(item).el;
-
-      card.appendChild(leftBlock);
-      card.appendChild(btn);
-      this.itemsList.appendChild(card);
-
-      this.maybeCheckKaraoke(item, card);
-    });
+  // `manual`: the button was clicked (also retries after a failure; scrolling does not).
+  async loadMoreResults(manual) {
+    const pg = this.searchPaging;
+    if (pg.loading || this.viewMode !== "search" || this.currentSearchView !== "tracks") return;
+    if (!pg.hasMore || (pg.failed && !manual)) return;
+    pg.loading = true;
+    pg.failed = false;
+    this.renderLoadMoreRow();
+    const token = pg.token;
+    const next = pg.page + 1;
+    const url = this.viewingArtist && this.viewingArtist.id
+      ? `${API_BASE}/artist-songs?channel_id=${encodeURIComponent(this.viewingArtist.id)}&page=${next}`
+      : `${API_BASE}/search?q=${encodeURIComponent(pg.query)}&mode=${encodeURIComponent(pg.mode)}&page=${next}`;
+    try {
+      const response = await fetch(url);
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      const payload = await response.json();
+      if (token !== pg.token) return;                         // the user started another search meanwhile
+      const known = new Set(this.searchResults.map((r) => r.id));
+      const fresh = (payload.tracks || []).filter((t) => !known.has(t.id));
+      pg.page = next;
+      pg.hasMore = !!payload.has_more && fresh.length > 0;
+      this.searchResults.push(...fresh);
+      this.itemCount.textContent = this.searchResults.length;
+      if (this._loadMoreRow && this._loadMoreRow.isConnected) this._loadMoreRow.remove();
+      fresh.forEach((item) => this.itemsList.appendChild(this.buildResultCard(item)));
+      window.appLog && window.appLog.info("fetch", `Search page ${next + 1}: ${fresh.length} more result(s)`);
+    } catch (err) {
+      if (token !== pg.token) return;
+      pg.failed = true;
+      window.appLog && window.appLog.warn("fetch", `Loading more results failed: ${err.message || err}`);
+    } finally {
+      if (token === pg.token) {
+        pg.loading = false;
+        if (this.viewMode === "search" && this.currentSearchView === "tracks") this.renderLoadMoreRow();
+      }
+    }
   }
 
   /**
@@ -945,10 +1061,32 @@ class KaraokeApp {
    * blocking on all of them up front.
    */
   maybeCheckKaraoke(item, card) {
-    if (!item.karaoke_check_pending) return;
+    if (!item.karaoke_check_pending || item._karaokeQueued) return;
+    item._karaokeQueued = true;
+    this._karaokeQueue.push(() => this.runKaraokeCheck(item, card));
+    this.pumpKaraokeChecks();
+  }
 
+  // Every check costs YouTube searches: run 3 at a time instead of one per row all at once.
+  pumpKaraokeChecks() {
+    while (this._karaokeActive < 3 && this._karaokeQueue.length) {
+      const task = this._karaokeQueue.shift();
+      this._karaokeActive++;
+      Promise.resolve()
+        .then(task)
+        .catch(() => {})
+        .finally(() => {
+          this._karaokeActive--;
+          this.pumpKaraokeChecks();
+        });
+    }
+  }
+
+  runKaraokeCheck(item, card) {
+    item._karaokeQueued = false;
+    if (!card.isConnected) return null;                      // the list was replaced meanwhile
     const durationParam = item.duration_seconds ? `&duration=${encodeURIComponent(item.duration_seconds)}` : "";
-    fetch(`${API_BASE}/karaoke-check?artist=${encodeURIComponent(item.artist)}&title=${encodeURIComponent(item.title)}${durationParam}&tier=${this.settings.accuracyTier}`)
+    return fetch(`${API_BASE}/karaoke-check?artist=${encodeURIComponent(item.artist)}&title=${encodeURIComponent(item.title)}${durationParam}&tier=${this.settings.accuracyTier}`)
       .then((res) => (res.ok ? res.json() : null))
       .then((data) => {
         item.karaoke_check_pending = false;
@@ -1135,6 +1273,7 @@ class KaraokeApp {
         this.renderQueueView({ keepView: true });
       } else {
         this.renderQueueView({ keepView: true });
+        this.showToast(`"${item.title}" is ready - it's waiting in your queue.`);
       }
     } catch (err) {
       console.error("Processing launch failed:", err);
@@ -1190,11 +1329,11 @@ class KaraokeApp {
         const statusText = item.error || `${item.status || "queued"}${separatorText}`;
         card.innerHTML = `
           <div>
-            <div style="color: #ffffff; font-weight: 600; font-size: 14px;">${item.title}</div>
-            <div style="color: #aaaaaa; font-size: 12px; margin-top: 2px;">${item.artist}</div>
+            <div style="color: #ffffff; font-weight: 600; font-size: 14px;">${this.esc(item.title)}</div>
+            <div style="color: #aaaaaa; font-size: 12px; margin-top: 2px;">${this.esc(item.artist)}</div>
           </div>
           <span style="font-size: 11px; padding: 4px 8px; border-radius: 4px; background: #333; color: #fff; max-width: 46%; text-align: right;">
-            ${statusText}
+            ${this.esc(statusText)}
           </span>
         `;
 

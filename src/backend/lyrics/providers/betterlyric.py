@@ -217,18 +217,14 @@ class BetterLyricProvider(LyricsProvider):
 
     @staticmethod
     def _params(title: str, artist: str, album: str, duration: Optional[float]) -> Dict[str, Any]:
-        params: Dict[str, Any] = {
-            # short names (used by the public clients) ...
-            "s": title, "a": artist,
-            # ... and the long spelling, in case the deployment expects those
-            "title": title, "artist": artist,
-        }
+        # Only the short names the public clients use. Extra (long-form) parameters make the
+        # query count as "uncached" and the API answers 401 "API key required" -- that silently
+        # disabled this source for every song.
+        params: Dict[str, Any] = {"s": title, "a": artist}
         if album:
             params["al"] = album
-            params["album"] = album
         if duration:
             params["d"] = int(round(duration))
-            params["duration"] = int(round(duration))
         return params
 
     def _request_ttml(self, params: Dict[str, Any]) -> Optional[str]:
@@ -239,6 +235,8 @@ class BetterLyricProvider(LyricsProvider):
                 logger.debug("[betterlyric] %s failed: %r", endpoint, e)
                 continue
             if res.status_code != 200:
+                if res.status_code in (401, 403):
+                    logger.info("[betterlyric] %s answered %s: %s", endpoint, res.status_code, res.text[:120])
                 continue
             ttml = _extract_ttml(res.text)
             if ttml:

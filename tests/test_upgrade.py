@@ -211,37 +211,51 @@ def test_router_plans_by_tier_style_and_language():
     r = AlignmentRouter([sofa, fire, mms], fallback=mms)
     names = lambda ctx: [e.name for e in r.plan(ctx)]
     assert names(_ctx(0)) == ["mms_ctc"]
-    assert names(_ctx(1)) == ["sofa", "mms_ctc"]
-    assert names(_ctx(2, VocalStyle.EXTREME)) == ["firered", "sofa", "mms_ctc"]
+    assert names(_ctx(1)) == ["mms_ctc", "sofa"]                     # MMS first, SOFA fills gaps
+    assert names(_ctx(2, VocalStyle.EXTREME)) == ["firered", "mms_ctc", "sofa"]
     assert names(_ctx(1, language="de")) == ["mms_ctc"]            # SOFA model is English-only here
     assert names(_ctx(1, VocalStyle.RAP)) == ["mms_ctc"]
+    preferred = _ctx(1)
+    preferred.preferred_engine = "sofa"                              # Settings -> Word alignment: SOFA
+    assert names(preferred) == ["sofa", "mms_ctc"]
 
 
 def test_router_falls_back_when_engine_crashes_or_missing():
     mms = _Engine("mms_ctc", _wordify())
     broken, absent = _Engine("sofa", None), _Engine("hubertfa", _wordify(), available=False)
     r = AlignmentRouter([broken, absent, mms], fallback=mms)
-    out = r.align(list(ENGLISH), _ctx(1))
+    ctx = _ctx(1)
+    ctx.preferred_engine = "sofa"                  # make the crashing engine the primary one
+    out = r.align(list(ENGLISH), ctx)
     assert out.engines_used == ["mms_ctc"] and any("sofa failed" in n for n in out.notes)
     assert out.lines[0].words
 
 
-def test_router_multipass_picks_better_line_per_engine():
-    # engine A puts line 1's words in silence, engine B is right; the reverse for line 2
-    env = _env_with_voice([(1.0, 4.5), (6.0, 9.5)])
-    good_first = lambda lines: [LyricsLine(l.text, l.start, l.start + 3, words=[
-        LyricsWord(t, (l.start if i == 0 else 20.0) + 0.3 * k, (l.start if i == 0 else 20.0) + 0.3 * k + .25)
-        for k, t in enumerate(l.text.split())]) for i, l in enumerate(lines)]
-    good_second = lambda lines: [LyricsLine(l.text, l.start, l.start + 3, words=[
-        LyricsWord(t, (l.start if i == 1 else 20.0) + 0.3 * k, (l.start if i == 1 else 20.0) + 0.3 * k + .25)
-        for k, t in enumerate(l.text.split())]) for i, l in enumerate(lines)]
-    a, b = _Engine("sofa", good_first, languages={"en"}), _Engine("mms_ctc", good_second)
-    ctx = _ctx(2)
-    ctx.env = env
-    ctx.config = ProcessingConfig(tier=AccuracyTier.MAXIMUM, alignment_passes=2, use_singing_engines=True)
-    out = AlignmentRouter([a, b], fallback=b).align(list(ENGLISH), ctx)
-    assert out.engines_used == ["sofa", "mms_ctc"]
-    assert abs(out.lines[0].words[0].start - 1.0) < 0.01 and abs(out.lines[1].words[0].start - 6.0) < 0.01
+def test_router_fills_lines_the_primary_engine_could_not_place():
+    # MMS leaves line 2 without words (degenerate); SOFA is asked for exactly that line
+    def mms_fn(lines):
+        out = _wordify()(lines)
+        out[1] = lines[1]
+        return out
+    seen = {}
+
+    class _Sofa(_Engine):
+        def align(self, lines, ctx):
+            seen["focus"] = ctx.focus_lines
+            return super().align(lines, ctx)
+
+    mms, sofa = _Engine("mms_ctc", mms_fn), _Sofa("sofa", _wordify(offset=0.05), languages={"en"})
+    out = AlignmentRouter([sofa, mms], fallback=mms).align(list(ENGLISH), _ctx(1))
+    assert out.engines_used == ["mms_ctc", "sofa(filled 1)"]
+    assert seen["focus"] == frozenset({1})
+    assert out.lines[0].words[0].start == ENGLISH[0].start              # primary kept where it worked
+    assert abs(out.lines[1].words[0].start - (ENGLISH[1].start + 0.05)) < 1e-6
+
+
+def test_router_does_not_call_gap_fillers_when_nothing_is_missing():
+    mms, sofa = _Engine("mms_ctc", _wordify()), _Engine("sofa", _wordify(), languages={"en"})
+    out = AlignmentRouter([sofa, mms], fallback=mms).align(list(ENGLISH), _ctx(2))
+    assert out.engines_used == ["mms_ctc"] and sofa.calls == 0
 
 
 def test_router_skips_alignment_for_word_synced_lines():
@@ -286,6 +300,31 @@ def test_stretch_fix_leaves_supported_starts_alone():
     words = [LyricsWord("a", 2.0, 2.6), LyricsWord("b", 3.4, 4.0)]
     out, rep = enforce_onset_support([LyricsLine("a b", 2.0, 4.0, words=words)], env)
     assert rep.shifted_starts == 0 and out[0].words[1].start == 3.4
+
+
+def test_sofa_clips_end_at_a_quiet_point_instead_of_inside_the_next_line():
+    # line 1 sung 1.0-3.4, line 2 from 4.0; the provider says line 2 starts at 4.2 (late)
+    from backend.alignment.engines.external_fa import SOFAEngine
+    env = _env_with_voice([(1.0, 3.4), (4.0, 6.5)], dur=10.0)
+    lines = [LyricsLine("one two three", 1.0, None), LyricsLine("four five six", 4.2, None)]
+    jobs = [(0, "one two three", ["one", "two", "three"]), (1, "four five six", ["four", "five", "six"])]
+    b = SOFAEngine()._clip_bounds(lines, jobs, env, 10.0)
+    assert b[0][1] <= 4.0 + SOFAEngine.PAD + 0.05, b       # never runs into line 2's singing
+    assert b[1][0] <= 4.0, b                                # line 2's clip catches its early start
+    assert b[0][0] <= 1.0 and b[1][1] >= 6.5
+
+
+def test_held_note_end_ignores_quiet_reverb_tail():
+    from backend.lyrics.timing import sustain_end
+    t = np.arange(int(6.0 * SR)) / SR
+    amp = np.where((t >= 1.0) & (t < 2.5), 0.3, 0.0)
+    amp = np.where((t >= 2.5) & (t < 4.0), 0.012, amp)       # -28 dB tail: reverb / bleed, still "voiced"
+    x = (amp * np.sin(2 * np.pi * 220 * t)).astype(np.float32)
+    x += np.random.default_rng(1).normal(0, 0.0005, t.size).astype(np.float32)
+    env = VocalEnvelope.from_samples(x)
+    assert env.voiced_run_end(2.0, 6.0) > 3.5                 # the plain mask follows the tail ...
+    end = sustain_end(env, LyricsWord("hold", 1.0, 2.0), 6.0)
+    assert 2.4 <= end <= 2.7, end                             # ... the held note stops with the singer
 
 
 # --------------------------------------------------------------------- sync ----

@@ -322,6 +322,36 @@ def _layout_over_segments(tokens: List[str], weights: List[float],
 # Word end extension
 # --------------------------------------------------------------------------- #
 
+SUSTAIN_DROP_DB = 18.0     # a held note ends where the level falls this far below the word's peak (benchmarked 8-99 dB)
+
+
+def sustain_end(env, word: LyricsWord, limit: float, drop_db: Optional[float] = None) -> float:
+    """Where the singer really lets go of `word`: follow the voiced run from the word's end, but
+    stop once the level has fallen `drop_db` below the word's own peak. The plain voiced mask
+    also counts reverb tails and separator bleed as "singing", which kept the last word of
+    every line lit far too long."""
+    drop_db = SUSTAIN_DROP_DB if drop_db is None else drop_db
+    run_end = env.voiced_run_end(word.end, limit)
+    if run_end <= word.end:
+        return word.end
+    ia, ib = env.i(word.start), env.i(max(word.end, word.start + env.hop))
+    if ib <= ia or not hasattr(env, "rms_db") or env.rms_db.size == 0:
+        return run_end
+    peak = float(np.max(env.rms_db[ia:ib]))
+    floor = peak - drop_db
+    i, stop = env.i(word.end), env.i(run_end)
+    quiet = 0
+    while i < stop:
+        if env.rms_db[i] < floor:
+            quiet += 1
+            if quiet >= 3:                       # 30 ms below the floor: the note is over
+                return max(word.end, env.t(i - quiet + 1))
+        else:
+            quiet = 0
+        i += 1
+    return run_end
+
+
 def extend_word_ends(words: List[LyricsWord], env=None, next_line_start: Optional[float] = None,
                      max_extend: float = 2.0, small_gap: float = 0.12, no_env_gap: float = 0.45) -> None:
     """In-place. A word keeps highlighting while the singer holds it, and stops
@@ -341,7 +371,7 @@ def extend_word_ends(words: List[LyricsWord], env=None, next_line_start: Optiona
                 else:
                     # only follow singing that CONTINUES from the word, not stray
                     # voiced bits further on (those belong to something else)
-                    run_end = env.voiced_run_end(w.end, min(nxt, w.end + max_extend))
+                    run_end = sustain_end(env, w, min(nxt, w.end + max_extend))
                     if run_end > w.end:
                         w.end = min(run_end + 0.03, nxt)
             elif gap <= no_env_gap:
@@ -350,7 +380,7 @@ def extend_word_ends(words: List[LyricsWord], env=None, next_line_start: Optiona
             limit = w.end + max_extend
             if next_line_start is not None:
                 limit = min(limit, next_line_start)
-            w.end = max(w.end, env.voiced_run_end(w.end, limit))
+            w.end = max(w.end, sustain_end(env, w, limit))
 
 
 # --------------------------------------------------------------------------- #

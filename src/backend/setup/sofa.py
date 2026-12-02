@@ -76,10 +76,12 @@ def sofa_command(python: str, src: Path, ckpt: Path, dictionary: Path, folder: P
 class SofaComponent(Component):
     id = "sofa"
     title = tr("SOFA (Singstimmen-Alignment, Englisch)", "SOFA (singing alignment, English)")
-    description = tr("Genauere Wortzeiten bei gesungenen Texten und gedehnten Vokalen. "
-                     "Wird automatisch genutzt, sobald installiert (ab Stufe „Balanced“).",
-                     "More accurate word timing for sung lyrics and held vowels. "
-                     "Used automatically once installed (from the Balanced tier up).")
+    description = tr("Singstimmen-Aligner für gesungene Texte und gedehnte Vokale. Übernimmt automatisch Zeilen, "
+                     "die die Standard-Ausrichtung nicht schafft (ab Stufe „Balanced“); unter "
+                     "Einstellungen → Wort-Ausrichtung auch als erste Engine wählbar.",
+                     "Singing aligner for sung lyrics and held vowels. Automatically takes over lines the default "
+                     "aligner cannot place (from the Balanced tier up); can be made the first engine under "
+                     "Settings → Word alignment.")
     size_label = tr("ca. 1,3 GB", "approx. 1.3 GB")
     license_note = tr("Modell: CC BY-NC-SA 4.0 (nur nicht-kommerzielle Nutzung)",
                       "Model: CC BY-NC-SA 4.0 (non-commercial use only)")

@@ -296,7 +296,10 @@ def start_app(python: Path) -> int:
         kwargs["creationflags"] = 0x00000008 | 0x00000200    # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
     else:
         kwargs["start_new_session"] = True
-    proc = subprocess.Popen([exe, str(app)], **kwargs)
+    try:
+        proc = subprocess.Popen([exe, str(app)], **kwargs)
+    finally:
+        err.close()                                          # the child keeps its own handle
     deadline = time.time() + CRASH_WINDOW_S
     while time.time() < deadline:
         code = proc.poll()

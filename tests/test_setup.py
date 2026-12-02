@@ -186,6 +186,24 @@ def test_sofa_requirement_filter_and_command():
     assert cmd[1].endswith("sofa_runner.py") and cmd[2].endswith("infer.py") and "--ckpt" in cmd and cmd[cmd.index("--out_formats") + 1] == "TextGrid"
 
 
+def test_component_paths_follow_a_moved_project_folder():
+    from backend.setup import paths
+    from backend.setup.components import ComponentManager
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        (root / "components" / "sofa" / "src").mkdir(parents=True)
+        saved = paths.ROOT
+        paths.ROOT = root
+        try:
+            old = {"python": "Z:/gone/YTK/.venv/Scripts/python.exe", "src_path": "Z:/gone/YTK/components/sofa/src"}
+            moved = ComponentManager._relocate(old)
+            assert moved["src_path"] == str(root / "components" / "sofa" / "src")
+            assert moved["python"] == sys.executable                 # no venv at the new place: the running one
+            assert ComponentManager._relocate({"src_path": "Z:/gone/YTK/components/hubertfa/src"}) is None
+        finally:
+            paths.ROOT = saved
+
+
 def test_sofa_runner_starts_infer_with_the_same_arguments():
     import subprocess
     with tempfile.TemporaryDirectory() as tmp:
@@ -194,7 +212,9 @@ def test_sofa_runner_starts_infer_with_the_same_arguments():
         out = subprocess.run(sofa_command(sys.executable, tmp, Path("/m/c.ckpt"), Path("/d.txt"), Path("/w")),
                              capture_output=True, text=True, cwd=str(tmp))
         assert out.returncode == 0, out.stderr
-        assert "ARGS --ckpt /m/c.ckpt --folder /w --dictionary /d.txt --out_formats TextGrid" in out.stdout
+        expected = (f"ARGS --ckpt {Path('/m/c.ckpt')} --folder {Path('/w')} --dictionary {Path('/d.txt')} "
+                    f"--out_formats TextGrid")                      # Windows prints back-slashes
+        assert expected in out.stdout, out.stdout
         assert "NAME __main__" in out.stdout
 
 

@@ -259,7 +259,9 @@ def test_normalize_handles_accents_and_specials():
     assert n("Straße") == "strasse"
     assert n("Über!") == "uber"
     assert n("don't") == "don't"
-    assert n("2024") == "" and n("你好") == ""
+    assert n("2024") == ""
+    # Han is romanised for the CTC model when pykakasi/uroman is installed, otherwise unalignable
+    assert n("你好") in ("", "nihao") or n("你好").isascii()
 
 
 def test_degenerate_alignments_are_dropped():

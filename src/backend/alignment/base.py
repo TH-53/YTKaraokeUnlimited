@@ -18,6 +18,8 @@ class AlignmentContext:
     language: Optional[str] = None          # ISO-639-1 of the sung language, when known
     env: object = None                      # vocal_activity.VocalEnvelope of the stem
     whisper_factory: object = None          # zero-arg callable -> WhisperAligner (last resort)
+    preferred_engine: str = "auto"          # user setting: "auto" (MMS first) or a singing engine's name
+    focus_lines: Optional[frozenset] = None # gap filling: only these line indices need word timing
 
 
 class AlignerEngine(ABC):

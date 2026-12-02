@@ -13,3 +13,9 @@ config/
 logs/
 bin/
 runtime/
+
+# Python bytecode
+__pycache__/
+*.pyc
+
+CLAUDE.md

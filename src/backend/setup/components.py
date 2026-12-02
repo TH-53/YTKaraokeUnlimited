@@ -172,10 +172,43 @@ class ComponentManager:
         comp = self.components.get(cid)
         if comp is None:
             return None
-        rec = self._read().get(cid)
+        data = self._read()
+        rec = data.get(cid)
         if rec and comp.verify(rec):
             return rec
+        moved = self._relocate(rec) if rec else None
+        if moved and comp.verify(moved):
+            # The project folder was moved or copied: the manifest still pointed at the old place.
+            with self._lock:
+                data = self._read()
+                data[cid] = moved
+                self._write(data)
+            return moved
         return comp.detect()
+
+    _ROOT_MARKERS = ("components", ".venv", "venv", "bin", "runtime")
+
+    @classmethod
+    def _relocate(cls, rec: dict) -> Optional[dict]:
+        """Copy of a runtime record with absolute paths that no longer exist re-based onto this
+        project root (e.g. E:/old/YTK/components/sofa/... -> <root>/components/sofa/...)."""
+        out, changed = dict(rec), False
+        for key, value in rec.items():
+            if not isinstance(value, str) or not (key.endswith("_path") or key == "python"):
+                continue
+            old = Path(value)
+            if not old.is_absolute() or old.exists():
+                continue
+            parts = old.parts
+            idx = next((i for i, part in enumerate(parts) if part.lower() in cls._ROOT_MARKERS), None)
+            candidate = paths.ROOT.joinpath(*parts[idx:]) if idx is not None else None
+            if candidate is not None and candidate.exists():
+                out[key], changed = str(candidate), True
+            elif key == "python":
+                out[key], changed = sys.executable, True          # the interpreter running the app
+            else:
+                return None
+        return out if changed else None
 
     def status(self) -> List[dict]:
         out = []

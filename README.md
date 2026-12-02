@@ -126,7 +126,7 @@ The **Quality** slider next to the search box (Fast / Balanced / Maximum Accurac
 | Lyrics providers | LRCLIB, SimpMusic, NetEase, Spotify; first clean line-synced hit wins | all enabled ones in your Settings order; word-synced beats line-synced unless turned off | same, plus Whisper language ID on script conflicts and a Whisper transcript check of every candidate (a text that does not match what is sung is demoted) |
 | Candidate limits | 8 s duration delta | 5 s (3 s soft) | 5 s (3 s soft) |
 | Karaoke upload | metadata duration gate (8 s) | metadata duration gate (6 s) | studio track is downloaded + separated; DTW maps timing onto the karaoke track; rejected if the arrangement differs |
-| Alignment | MMS-CTC | SOFA (if installed in Setup) else MMS-CTC, held-note fix | genre-routed, 2 engines, per-line best, FireRedASR for extreme vocals |
+| Alignment | MMS-CTC | MMS-CTC; installed SOFA / HubertFA fill the lines MMS cannot place | as Balanced, FireRedASR first for extreme vocals |
 
 A cached song remembers the tier it was built at; asking for a higher tier re-runs only the lyrics step.
 
@@ -135,11 +135,58 @@ A cached song remembers the tier it was built at; asking for a higher tier re-ru
 - `backend/search/canonical.py` - studio duration / album / tags / vocal style from YouTube Music (`ytmusicapi`). It has no genre or language field: style is derived from tags and keywords, language only from the script of title/artist.
 - `backend/lyrics/validation.py` - artist/title/duration/script/language scoring and hard rejects (wrong-script lyrics, duration delta, lyrics running past the track end).
 - `backend/lyrics/providers/musixmatch.py` - new; `spotify.py` now picks the best of 5 search hits by title, artist and duration.
-- `backend/alignment/` - `AlignerEngine` interface, `AlignmentRouter`, engines (`mms_ctc`, `sofa`, `hubertfa`, `firered`) and `stretch.py` (a word can only start where the singer starts a syllable).
+- `backend/alignment/` - `AlignerEngine` interface, `AlignmentRouter`, engines (`mms_ctc`, `sofa`, `hubertfa`, `firered`) and `stretch.py` (held-note correction; switched off in every tier, see *Word-sync accuracy* below).
 - `backend/sync/audio_sync.py` - duration gate and chroma-DTW timeline mapping (numpy/scipy only).
 - `backend/setup/` - launcher/Setup-dialog backend (stdlib only): core install, component manager, add-ons (`sofa.py`, `hubertfa.py`, `firered.py` + `firered_worker.py`, shared installer helpers in `pyreq.py`), settings store. `launcher.py` is the start script; `run.bat` / `run.sh` + `scripts/bootstrap.ps1` fetch Python first.
 
 Tests (no torch/network): `python tests/test_timing.py`, `test_upgrade.py`, `test_orchestration.py`, `test_setup.py`, `test_bootstrap.py`
+
+## Word-sync accuracy (measured)
+
+Word timing was benchmarked against human-timed Apple-Music TTML (BetterLyrics) on two songs, with
+the line timings jittered by ±0.3 s like a typical LRCLIB file (Balanced tier, SOFA installed):
+
+| | before | now |
+|---|---|---|
+| median word-start error | 126-239 ms | 52-54 ms |
+| average late bias | +259 to +389 ms | +3 to +21 ms |
+| words within 250 ms | 51-62 % | 96-97 % |
+| line-final word held too long (median) | +583 to +686 ms | -86 to +46 ms |
+
+What caused the delay and the over-long words:
+
+- **SOFA got 16 kHz audio.** Its model works on 44.1 kHz mel spectrograms up to 16 kHz; everything above 8 kHz (the consonant
+  attacks) was missing, so words started on the vowel - late. Clips are now cut from the stem at its own sample rate.
+- **SOFA clips ran 0.6 s into the next line**, so the next line's first syllables were stretched onto this line's last word (or
+  words were crushed to 0 ms at the clip edge). Clips are now cut at the quietest point near each line boundary and stop at a long
+  instrumental break.
+- **The "stretch fix" pushed correct word starts later** (moved ~34 words per song, +50-80 ms average bias for SOFA *and* MMS)
+  and extended the word before. It is now off in every tier.
+- **Held notes followed reverb tails / separator bleed** for up to 2 s. A held note now ends when the level drops 18 dB below the word's own peak.
+- **Routing:** the global MMS alignment + repair was more accurate than SOFA on its own and than any per-line mix of both,
+  so it is the primary engine; SOFA/HubertFA fill the lines MMS gives up on. *Settings -> Word alignment* can make SOFA or HubertFA the primary engine.
+- HubertFA retries on the CPU when the GPU run fails (e.g. missing cuDNN) instead of failing the song.
+
+## Search
+
+- Scroll to the bottom of the results (or click *Load more results*) for the next page: more YouTube Music matches first, then
+  ordinary YouTube results. Results already shown never repeat. Artist pages are loaded 25 songs at a time.
+- Karaoke-version checks run three at a time instead of one request per row at once.
+- Recent searches are suggested in the search box. Songs already generated on this computer show a *Ready* badge.
+
+## Keyboard shortcuts (press `?` in the app)
+
+| Key | Action |
+|---|---|
+| Space / ← → | play-pause / seek 5 s |
+| ↑ ↓ | volume |
+| N / P | next / previous song in the queue |
+| [ / ] (Shift: ×5) | lyrics 50 ms earlier / later (saved per song); `\` resets |
+| V | hear vocals on/off |
+| F | fullscreen lyrics |
+| / or Ctrl+K | search |
+
+Media keys and the OS media overlay work too (Media Session API). Queue rows have *play next* and *remove* buttons.
 
 ## Program log, library and display options
 
@@ -147,4 +194,6 @@ Tests (no torch/network): `python tests/test_timing.py`, `test_upgrade.py`, `tes
 - **Generate / Play / Refetch**: split button on every result and library row. *Play* never starts the pipeline; *Refetch* skips the local copy and fetches lyrics fresh (stems are kept).
 - **Library tab**: lists songs already generated in `content/generated` (metadata, script/romanisation status), plays them instantly, refetches or deletes them.
 - **`content/generated/_raw_temp`** is emptied at startup (files older than 2 min), and after the last running generate/refetch job ends (success or error). Finished songs are never touched.
+- **Local server**: only answers the app itself. Requests from other websites are refused, and `/api/audio` only streams audio files of generated songs (it used to serve any file on the disk to any web page).
+- Moving or copying the project folder no longer disables installed add-ons: their recorded paths are re-based onto the new folder.
 - **Lyrics settings**: line placement, *Force romanisation* (needs `pykakasi` / `uroman` / `unidecode` for real readings) and letter-by-letter highlighting. All UI settings persist in `config/settings.json` (key `ui`).

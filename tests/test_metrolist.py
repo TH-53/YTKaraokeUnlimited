@@ -134,10 +134,10 @@ def test_unison_looks_up_video_id_first_and_parses_ttml_or_elrc():
 
     def handler(url, params=None, timeout=0, headers=None):
         calls.append(dict(params))
-        return Resp({"data": {"format": "ttml", "lyrics": ttml}}) if "videoId" in params else Resp({}, 404)
+        return Resp({"data": {"format": "ttml", "lyrics": ttml}}) if "v" in params else Resp({}, 404)
     with patched_get(handler):
         out = UnisonProvider().fetch(LyricsRequest("Queen", "Bohemian Rhapsody", 355.0, video_id="fJ9rUzIMcZQ"))
-    assert calls[0] == {"videoId": "fJ9rUzIMcZQ"} and len(calls) == 1          # id hit is final
+    assert calls[0] == {"v": "fJ9rUzIMcZQ"} and len(calls) == 1          # id hit is final
     assert out.is_word_synced and [w.text for w in out.lines[0].words] == ["Is", "this"]
 
     def only_metadata(url, params=None, timeout=0, headers=None):
@@ -146,7 +146,7 @@ def test_unison_looks_up_video_id_first_and_parses_ttml_or_elrc():
     calls.clear()
     with patched_get(only_metadata):
         out = UnisonProvider().fetch(LyricsRequest("Queen", "Bohemian Rhapsody", 355.0, video_id="x"))
-    assert "videoId" in calls[0] and "song" in calls[1] and out.is_word_synced
+    assert "v" in calls[0] and "song" in calls[1] and out.is_word_synced
     with patched_get(lambda *a, **k: Resp("", 404)):
         assert UnisonProvider().fetch(LyricsRequest("Queen", "Bohemian Rhapsody", 355.0)) is None
 
